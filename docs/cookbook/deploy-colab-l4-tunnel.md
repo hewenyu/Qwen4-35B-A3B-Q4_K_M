@@ -25,9 +25,11 @@ bash scripts/colab-l4-service.sh up \
 On startup, `scripts/colab-l4-service.sh up`:
 
 1. Allocates or reuses the isolated `qwen4-basalt-l4` Colab L4 session (`data/colab/sessions.json`).
-2. Reads the API key from `--api-key`, `BASALT_API_KEY`, or `data/colab/api_key.txt` (generating and saving a `sk-qwen4-...` key on first run).
-3. Streams `/opt/basalt` and `/usr/local/cuda-13.5` directly from the prebuilt single-layer image `ghcr.io/hewenyu/qwen4-35b-a3b-q4_k_m:sm89` without compiling CUDA sources on the VM.
-4. Builds `/content/models/Qwen4-35B-A3B-Q4_K_M.basalt` (`37.36 GiB`) if absent, preloads all `10,240` experts into L4's `24 GB` VRAM (`l4-24g` preset, `max-context=262144`), and starts `cloudflared` (`https://<subdomain>.trycloudflare.com` by default, or `CF_TUNNEL_TOKEN` custom domain).
+2. Mounts Google Drive at `/content/drive` and uses a dedicated repository folder (`/content/drive/MyDrive/Qwen4-35B-A3B-Q4_K_M`, with `models/` and `profiles/` subdirectories so artifacts never collide with other projects).
+3. Reads the API key from `--api-key`, `BASALT_API_KEY`, or `data/colab/api_key.txt` (generating and saving a `sk-qwen4-...` key on first run).
+4. Streams `/opt/basalt` and `/usr/local/cuda-13.5` directly from the prebuilt single-layer image `ghcr.io/hewenyu/qwen4-35b-a3b-q4_k_m:sm89` without compiling CUDA sources on the VM.
+5. Restores `Qwen4-35B-A3B-Q4_K_M.basalt` (`37.36 GiB`) sequentially from `/content/drive/MyDrive/Qwen4-35B-A3B-Q4_K_M/models/` onto local VM SSD if already cached (skipping Hugging Face download and 5-minute `.basalt` conversion while keeping runtime `O_DIRECT`/`mmap` off FUSE), or builds and atomically saves it to Google Drive on first run.
+6. Preloads all `10,240` experts into L4's `24 GB` VRAM (`l4-24g` preset, `max-context=262144`) and starts `cloudflared` (`https://<subdomain>.trycloudflare.com` by default, or `CF_TUNNEL_TOKEN` custom domain).
 
 ## Step 2: Share and verify the HTTPS endpoint
 
