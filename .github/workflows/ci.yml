@@ -51,9 +51,6 @@ jobs:
             -t qwen4-basalt:sm89 \
             .
 
-      - name: Verify single-layer invariant and runtime linkage
-        run: bash scripts/verify-single-layer.sh qwen4-basalt:sm89
-
       - name: Measure uncompressed, compressed, and component sizes
         run: |
           set -euo pipefail
@@ -75,19 +72,22 @@ jobs:
           docker images qwen4-basalt:sm89
 
           echo "--- Internal Directory Breakdown ---"
-          docker run --rm --entrypoint /bin/sh qwen4-basalt:sm89 -c '
+          docker run --rm --platform linux/amd64 --entrypoint /bin/sh qwen4-basalt:sm89 -c '
             du -sh /opt/basalt /opt/basalt/bin /opt/basalt/.venv /usr/local/cuda-13.5 /usr/lib/x86_64-linux-gnu 2>/dev/null || true
           '
 
           {
-            echo "## Single-Layer Image Size Report (\`qwen4-basalt:sm89\`)"
+            echo "## Single-Layer Image Size Report (qwen4-basalt:sm89)"
             echo ""
             echo "| Metric | Value |"
             echo "|---|---|"
-            echo "| **RootFS Layers** | \`${LAYERS}\` |"
-            echo "| **Uncompressed RootFS Size** | **${RAW_GIB} GiB** (\`${RAW_MIB} MiB\`) |"
-            echo "| **Compressed Pull / Archive Size (gzip)** | **${GZ_GIB} GiB** (\`${GZ_MIB} MiB\`) |"
+            echo "| **RootFS Layers** | ${LAYERS} |"
+            echo "| **Uncompressed RootFS Size** | **${RAW_GIB} GiB** (${RAW_MIB} MiB) |"
+            echo "| **Compressed Pull / Archive Size (gzip)** | **${GZ_GIB} GiB** (${GZ_MIB} MiB) |"
           } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Verify single-layer invariant and runtime linkage
+        run: bash scripts/verify-single-layer.sh qwen4-basalt:sm89
 
       - name: Log in to GHCR on default branch
         if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')
