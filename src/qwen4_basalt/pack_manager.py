@@ -11,6 +11,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Callable, Mapping, Sequence
@@ -767,9 +768,8 @@ def build_pack(
             stream_opener=stream_opener,
         )
 
-    python_bin = request.basalt_root / ".venv" / "bin" / "python"
-    if not python_bin.is_file():
-        python_bin = Path("python3")
+    venv_python = request.basalt_root / ".venv" / "bin" / "python"
+    python_bin = venv_python if venv_python.is_file() else Path(sys.executable or "python3")
     convert_script = request.basalt_root / "tools" / "convert" / "convert.py"
     if not convert_script.is_file():
         raise FileNotFoundError(f"Basalt converter not found at {convert_script}")

@@ -3,7 +3,7 @@ ALL_IN_ONE_IMAGE ?= qwen4-basalt:sm89-all-in-one
 PLATFORM ?= linux/amd64
 PORT ?= 18080
 
-.PHONY: build build-all-in-one verify-image pack up down logs smoke-test unload test governance check
+.PHONY: build build-all-in-one verify-image pack up down logs smoke-test unload colab-up colab-status colab-logs colab-rotate-key colab-url colab-down test governance check
 
 build:
 	docker buildx build --platform $(PLATFORM) --target runtime --load -t $(IMAGE) .
@@ -31,6 +31,24 @@ smoke-test:
 
 unload:
 	QWEN4_IMAGE=$(IMAGE) docker compose exec qwen4 qwen4-ctl unload --url http://127.0.0.1:$(PORT)
+
+colab-up:
+	bash scripts/colab-l4-service.sh up
+
+colab-status:
+	bash scripts/colab-l4-service.sh status
+
+colab-logs:
+	bash scripts/colab-l4-service.sh logs
+
+colab-rotate-key:
+	bash scripts/colab-l4-service.sh rotate-key
+
+colab-url:
+	bash scripts/colab-l4-service.sh url
+
+colab-down:
+	bash scripts/colab-l4-service.sh down
 
 test:
 	uv run --with pytest pytest -v

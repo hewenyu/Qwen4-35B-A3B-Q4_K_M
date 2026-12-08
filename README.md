@@ -142,6 +142,7 @@ export ANTHROPIC_MODEL="Qwen4-35B-A3B"
 - **环境变量与硬件预设字典**：[docs/configuration.md](docs/configuration.md)
 - **Colab L4 & RTX 4080 实测基准报告**：[docs/benchmarks.md](docs/benchmarks.md)
 - **RTX 4090 / 4080 / L4 部署手册**：[docs/cookbook/deploy-rtx4090-and-l4.md](docs/cookbook/deploy-rtx4090-and-l4.md)
+- **Google Colab L4 + Cloudflare Tunnel + API Key 一键常驻脚本**：[docs/cookbook/deploy-colab-l4-tunnel.md](docs/cookbook/deploy-colab-l4-tunnel.md)（[`scripts/colab-l4-service.sh`](scripts/colab-l4-service.sh)）
 - **`.basalt` 模型包封装与离线镜像指南**：[docs/cookbook/build-basalt-pack.md](docs/cookbook/build-basalt-pack.md)
 - **架构决策记录（Agent Notes）**：[.agents/notes/README.md](.agents/notes/README.md)
 - **贡献指南**：[CONTRIBUTING.md](CONTRIBUTING.md)

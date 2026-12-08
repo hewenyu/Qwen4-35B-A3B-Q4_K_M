@@ -16,4 +16,5 @@ models/*.safetensors
 models/tmp/
 data/
 !data/.gitkeep
+.data/
 *.DS_Store
