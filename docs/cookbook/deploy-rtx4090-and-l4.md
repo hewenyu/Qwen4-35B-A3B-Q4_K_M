@@ -4,7 +4,7 @@ This guide deploys the single-layer `qwen4-basalt:sm89` container on any NVIDIA 
 
 ## Prerequisites
 
-- Linux x86-64 host (or WSL2 on Windows) with an NVIDIA Ada Lovelace GPU (`RTX 4090`, `RTX 4080`, `RTX 4070 SUPER`, `NVIDIA L4`, or `L40S`).
+- Linux x86-64 host (or WSL2 on Windows / cloud DinD pod) with an NVIDIA Ada Lovelace GPU (`RTX 4090`, `RTX 4080`, `RTX 4070 SUPER`, `RTX 4060 Ti 16 GB`, `NVIDIA L4`, or `L40S`).
 - NVIDIA driver `580.82+` (`R580`, `R595`, `R610`, or `R615.71.09+`).
 - Docker Engine `24+` with `nvidia-container-toolkit`.
 - At least `32 GiB` system RAM (`48–64 GiB` keeps 100% of cold experts and the `Q5_1` Engram table in RAM with zero SSD reads) and `55 GiB` free NVMe space for `/models` and `/data`.
@@ -32,7 +32,7 @@ make build
 make verify-image
 ```
 
-`make verify-image` confirms `RootFS.Layers == 1`, `NVIDIA_DRIVER_CAPABILITIES=compute,utility,video`, FFmpeg dynamic loading, and `/opt/basalt/data/profiles/qwen4exp-40x256.prof`.
+`make verify-image` confirms `RootFS.Layers == 1`, `NVIDIA_DRIVER_CAPABILITIES=compute,utility`, `NVIDIA_REQUIRE_CUDA=cuda>=13.0`, FFmpeg dynamic loading, and `/opt/basalt/data/profiles/qwen4exp-40x256.prof`.
 
 ## Step 3: Provision `Qwen4-35B-A3B-Q4_K_M.basalt`
 

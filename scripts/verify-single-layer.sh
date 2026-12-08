@@ -19,11 +19,18 @@ fi
 echo "[verify] PASS: architecture = ${ARCH}"
 
 DRIVER_CAPS="$(docker image inspect "${IMAGE_TAG}" --format '{{range .Config.Env}}{{println .}}{{end}}' | grep '^NVIDIA_DRIVER_CAPABILITIES=' || true)"
-if [[ "${DRIVER_CAPS}" != *"video"* ]]; then
-    echo "[verify] FAIL: NVIDIA_DRIVER_CAPABILITIES must include 'video', got '${DRIVER_CAPS}'" >&2
+if [[ "${DRIVER_CAPS}" != *"compute"* || "${DRIVER_CAPS}" != *"utility"* ]]; then
+    echo "[verify] FAIL: NVIDIA_DRIVER_CAPABILITIES must include 'compute' and 'utility', got '${DRIVER_CAPS}'" >&2
     exit 1
 fi
 echo "[verify] PASS: ${DRIVER_CAPS}"
+
+REQUIRE_CUDA="$(docker image inspect "${IMAGE_TAG}" --format '{{range .Config.Env}}{{println .}}{{end}}' | grep '^NVIDIA_REQUIRE_CUDA=' || true)"
+if [[ "${REQUIRE_CUDA}" != "NVIDIA_REQUIRE_CUDA=cuda>=13.0" ]]; then
+    echo "[verify] FAIL: expected NVIDIA_REQUIRE_CUDA=cuda>=13.0 for GeForce/Tesla R580+ forward compat, got '${REQUIRE_CUDA}'" >&2
+    exit 1
+fi
+echo "[verify] PASS: ${REQUIRE_CUDA}"
 
 echo "[verify] running in-container linkage, FFmpeg, profile, and control-plane self-checks..."
 docker run --rm --platform linux/amd64 --entrypoint /bin/sh "${IMAGE_TAG}" -euc '

@@ -31,9 +31,11 @@ services:
       BASALT_IDLE_UNLOAD: ${BASALT_IDLE_UNLOAD:-}
       BASALT_IDLE_SLEEP: ${BASALT_IDLE_SLEEP:-}
       BASALT_AUTO_DOWNLOAD: ${BASALT_AUTO_DOWNLOAD:-false}
+      BASALT_DOWNLOAD_SOURCE: ${BASALT_DOWNLOAD_SOURCE:-auto}
       BASALT_PACK_URL: ${BASALT_PACK_URL:-}
       BASALT_API_KEY: ${BASALT_API_KEY:-}
       HF_TOKEN: ${HF_TOKEN:-}
+      MODELSCOPE_API_TOKEN: ${MODELSCOPE_API_TOKEN:-}
     volumes:
       - ${MODELS_DIR:-./models}:/models
       - ${DATA_DIR:-./data}:/data
@@ -43,4 +45,4 @@ services:
           devices:
             - driver: nvidia
               device_ids: ["${HOST_GPU_ID:-0}"]
-              capabilities: [gpu, compute, utility, video]
+              capabilities: [gpu, compute, utility]

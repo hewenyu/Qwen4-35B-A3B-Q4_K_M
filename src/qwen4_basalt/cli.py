@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -12,15 +13,12 @@ import urllib.request
 from qwen4_basalt.config_builder import RenderOptions, build_basalt_config
 from qwen4_basalt.entrypoint import run_entrypoint
 from qwen4_basalt.pack_manager import (
-    DEFAULT_DFLASH2_REPO,
-    DEFAULT_GGUF_FILE,
-    DEFAULT_GGUF_REPO,
-    DEFAULT_MMPROJ_FILE,
     DEFAULT_MODEL_NAME,
     PackBuildRequest,
     PackValidationError,
-    build_pack_from_huggingface,
+    build_pack,
     inspect_basalt_pack,
+    normalize_download_source,
 )
 from qwen4_basalt.presets import PRESET_REGISTRY, detect_hardware
 
@@ -100,9 +98,13 @@ def _cmd_inspect_pack(args: argparse.Namespace) -> int:
 
 
 def _cmd_build_pack(args: argparse.Namespace) -> int:
+    source = normalize_download_source(
+        args.source if args.source is not None else os.environ.get("BASALT_DOWNLOAD_SOURCE", "auto")
+    )
     req = PackBuildRequest(
         output_path=Path(args.out),
         basalt_root=Path(args.basalt_root),
+        download_source=source,
         gguf_repo=args.gguf_repo,
         gguf_filename=args.gguf_file,
         mmproj_filename=args.mmproj_file,
@@ -111,8 +113,10 @@ def _cmd_build_pack(args: argparse.Namespace) -> int:
         staging_dir=Path(args.staging_dir) if args.staging_dir else None,
         keep_sources=args.keep_sources,
         compat_bf16=not args.no_compat_bf16,
+        hf_token=os.environ.get("HF_TOKEN", "").strip() or None,
+        ms_token=os.environ.get("MODELSCOPE_API_TOKEN", "").strip() or None,
     )
-    info = build_pack_from_huggingface(req)
+    info = build_pack(req)
     print(
         f"Built {info.path} ({info.file_bytes / (1024**3):.2f} GiB, "
         f"sections={len(info.sections)}, vision={info.has_vision}, dflash2={info.has_dflash2})"
@@ -212,10 +216,16 @@ def build_parser() -> argparse.ArgumentParser:
     build_p = sub.add_parser("build-pack", help="Download GGUF + mmproj + DFlash2 and build .basalt pack")
     build_p.add_argument("--out", default="/models/Qwen4-35B-A3B-Q4_K_M.basalt", help="Destination .basalt path")
     build_p.add_argument("--basalt-root", default="/opt/basalt", help="Basalt-Ada installation root")
-    build_p.add_argument("--gguf-repo", default=DEFAULT_GGUF_REPO)
-    build_p.add_argument("--gguf-file", default=DEFAULT_GGUF_FILE)
-    build_p.add_argument("--mmproj-file", default=DEFAULT_MMPROJ_FILE)
-    build_p.add_argument("--dflash2-repo", default=DEFAULT_DFLASH2_REPO)
+    build_p.add_argument(
+        "--source",
+        choices=["auto", "huggingface", "modelscope", "hf", "ms"],
+        default=None,
+        help="Model hub source (auto detects Mainland China -> ModelScope vs global -> Hugging Face)",
+    )
+    build_p.add_argument("--gguf-repo", default=None)
+    build_p.add_argument("--gguf-file", default=None)
+    build_p.add_argument("--mmproj-file", default=None)
+    build_p.add_argument("--dflash2-repo", default=None)
     build_p.add_argument("--name", default=DEFAULT_MODEL_NAME)
     build_p.add_argument("--staging-dir", help="Optional persistent download directory")
     build_p.add_argument("--keep-sources", action="store_true", help="Keep downloaded GGUF and DFlash2 staging files")

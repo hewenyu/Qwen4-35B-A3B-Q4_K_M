@@ -12,14 +12,14 @@ Start both `builder` and `rootfs` stages from pure `docker.io/library/ubuntu:24.
 
 - **Build stage (`builder`)**: `cuda-minimal-build-13-5` (`nvcc`, `cudart-dev`, `cccl`, `cuobjdump`, `crt`) and `libcublas-dev-13-5`, compiling `KurrynDev13/Basalt-Ada` with `-DCMAKE_CUDA_ARCHITECTURES=89 -DBASALT_MODELS=qwen4exp -DBUILD_TESTING=OFF` and stripping binary symbols.
 - **Runtime assembly stage (`rootfs`)**: `cuda-cudart-13-5`, `libcublas-13-5`, and `cuda-compat-13-5` (for R580+ cloud L4 forward compatibility), plus NVDEC-capable FFmpeg runtime libraries (`libavformat60`, `libavcodec60`, `libavutil58`, `libswscale7`), Python 3, `/etc/ld.so.conf.d/nvidia.conf`, `/opt/basalt`, `qwen4_basalt`, and `profiles/qwen4exp-40x256.prof`. Purge `cuda-keyring`, APT caches, docs, manpages, and locales inside `rootfs`.
-- **Final delivery stage (`runtime`)**: Emit one ultra-lightweight runnable layer via `FROM scratch AS runtime` + `COPY --from=rootfs / /` with NVIDIA's official container-runtime `ENV` contract and `NVIDIA_DRIVER_CAPABILITIES=compute,utility,video`. Enforce `len(.RootFS.Layers) == 1` mechanically via `scripts/verify-single-layer.sh`.
+- **Final delivery stage (`runtime`)**: Emit one ultra-lightweight runnable layer via `FROM scratch AS runtime` + `COPY --from=rootfs / /` with NVIDIA's container-runtime `ENV` contract (`NVIDIA_DRIVER_CAPABILITIES=compute,utility` and `NVIDIA_REQUIRE_CUDA=cuda>=13.0` so both bare-metal and Docker-in-Docker GeForce/Tesla R580+ hosts boot without hook errors; bare-metal operators can pass `-e NVIDIA_DRIVER_CAPABILITIES=compute,utility,video` when host `libnvcuvid.so.1` NVDEC passthrough is desired). Enforce `len(.RootFS.Layers) == 1` mechanically via `scripts/verify-single-layer.sh`.
 
 ## Alternatives considered
 
 - **Pulling `nvidia/cuda:13.5.0-devel` and `nvidia/cuda:13.5.0-runtime` / `*-base`**: Downloads 3.5–4.8 GiB of unused CUDA toolkits (`nsight`, `cuda-gdb`, `libcusolver`, `libnpp`, `libnccl2`) and couples builds to heavy pre-packaged Docker Hub layers.
 - **Multi-layer `FROM ubuntu:24.04` final stage without `FROM scratch`**: Retains intermediate `RUN`/`COPY` layers and deleted package-manager metadata in layer history instead of delivering a single flattened runnable layer.
 - **`docker build --squash` flag**: Depends on legacy experimental Docker daemon configuration and fails on standard BuildKit container drivers.
-- **Omitting `cuda-compat-13-5` or `NVIDIA_DRIVER_CAPABILITIES=video`**: Breaks CUDA 13.5 execution on R580 cloud L4 hosts (`580.82.07`) or prevents `nvidia-container-toolkit` from mounting host `libnvcuvid.so.1` for NVDEC hardware video decoding.
+- **Hardcoding `NVIDIA_DRIVER_CAPABILITIES=compute,utility,video` or datacenter-only `NVIDIA_REQUIRE_CUDA` brand lists**: Nested Docker-in-Docker cloud pods (such as Lium, RunPod, and Vast.ai) allow only `compute,utility` and fail container creation on `video`, while NVIDIA's datacenter `NVIDIA_REQUIRE_CUDA` brand list omits `brand=geforce` on R580 (`580.x` / `CUDA 13.0`) drivers and rejects GeForce RTX 4060 Ti / 4080 / 4090 cards despite `cuda-compat-13-5` forward compatibility.
 
 ## Consequences
 

@@ -10,7 +10,7 @@
 |---|---|---:|---:|---|---:|---:|---:|---|---|
 | `l4-24g` | NVIDIA L4 | 24 GB | `262144` | `k8v4` | `600` | `0.0` | `8` | `false` | off |
 | `rtx4090-24g` | GeForce RTX 4090 | 24 GB | `262144` | `k8v4` | `700` | `0.0` | `8` | `false` | off |
-| `rtx4080-16g` | GeForce RTX 4080 / 4070 Ti SUPER | 16 GB | `262144` | `k8v4` | `700` | `0.0` | `8` | `true` | `1800s` |
+| `rtx4080-16g` | GeForce RTX 4080 / 4070 Ti SUPER / 4060 Ti 16 GB | 16 GB | `262144` | `k8v4` | `700` | `0.0` | `8` | `true` | `1800s` |
 | `rtx4070-12g` | GeForce RTX 4070 / 4070 SUPER | 12 GB | `262144` | `k8v4` | `500` | `0.0` | `8` | `true` | `1800s` |
 | `l40s-48g` | NVIDIA L40 / L40S / RTX 6000 Ada | 48 GB | `262144` | `k8v4` | `700` | `0.0` | `8` | `false` | off |
 
@@ -45,6 +45,9 @@ Reference static files for the primary targets live in [`config/basalt_config.l4
 | `BASALT_IDLE_SLEEP` | `0` | Linux sleep mode: release VRAM after N idle seconds while keeping RAM experts warm |
 | `BASALT_REASONING_EFFORT` | template default | Default reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`, `max`) |
 | `BASALT_API_KEY` | unset | Bearer / `x-api-key` secret written to a `0600` file and passed via `--api-key-file` |
-| `BASALT_AUTO_DOWNLOAD` | `false` | Build `/models/Qwen4-35B-A3B-Q4_K_M.basalt` automatically from Hugging Face if absent |
+| `BASALT_AUTO_DOWNLOAD` | `false` | Build `/models/Qwen4-35B-A3B-Q4_K_M.basalt` automatically on first boot if absent |
+| `BASALT_DOWNLOAD_SOURCE` | `auto` | Weight hub selector (`auto`, `huggingface`/`hf`, `modelscope`/`ms`). `auto` probes GeoIP (`CN` vs non-`CN`) and endpoint reachability to select ModelScope in Mainland China or Hugging Face globally |
+| `HF_TOKEN` | unset | Optional Hugging Face token for higher rate limits when pulling from Hugging Face |
+| `MODELSCOPE_API_TOKEN` | unset | Optional ModelScope bearer token when pulling from ModelScope |
 | `BASALT_PACK_URL` | unset | Direct HTTP(S) URL to download a prebuilt `.basalt` pack if absent |
 | `BASALT_USE_EXISTING_CONFIG` | `false` | Preserve an existing hand-edited `/data/basalt_config.json` instead of regenerating |

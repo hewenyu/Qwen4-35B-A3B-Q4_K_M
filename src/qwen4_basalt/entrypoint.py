@@ -9,15 +9,12 @@ from typing import Mapping, Sequence
 
 from qwen4_basalt.config_builder import RenderOptions, _parse_bool, build_basalt_config
 from qwen4_basalt.pack_manager import (
-    DEFAULT_DFLASH2_REPO,
-    DEFAULT_GGUF_FILE,
-    DEFAULT_GGUF_REPO,
-    DEFAULT_MMPROJ_FILE,
     PackBuildRequest,
     PackInspection,
-    build_pack_from_huggingface,
+    build_pack,
     download_pack_from_url,
     inspect_basalt_pack,
+    normalize_download_source,
 )
 from qwen4_basalt.presets import detect_hardware
 
@@ -40,6 +37,8 @@ def ensure_model_pack(
     env: Mapping[str, str],
     basalt_root: Path = Path("/opt/basalt"),
 ) -> PackInspection:
+    download_source = normalize_download_source(env.get("BASALT_DOWNLOAD_SOURCE", "auto"))
+
     if model_path.is_file():
         return inspect_basalt_pack(model_path)
 
@@ -54,26 +53,27 @@ def ensure_model_pack(
         request = PackBuildRequest(
             output_path=model_path,
             basalt_root=basalt_root,
-            gguf_repo=env.get("BASALT_GGUF_REPO", DEFAULT_GGUF_REPO).strip() or DEFAULT_GGUF_REPO,
-            gguf_filename=env.get("BASALT_GGUF_FILE", DEFAULT_GGUF_FILE).strip() or DEFAULT_GGUF_FILE,
-            mmproj_filename=env.get("BASALT_MMPROJ_FILE", DEFAULT_MMPROJ_FILE).strip() or DEFAULT_MMPROJ_FILE,
-            dflash2_repo=env.get("BASALT_DFLASH2_REPO", DEFAULT_DFLASH2_REPO).strip() or DEFAULT_DFLASH2_REPO,
+            download_source=download_source,
+            gguf_repo=env.get("BASALT_GGUF_REPO", "").strip() or None,
+            gguf_filename=env.get("BASALT_GGUF_FILE", "").strip() or None,
+            mmproj_filename=env.get("BASALT_MMPROJ_FILE", "").strip() or None,
+            dflash2_repo=env.get("BASALT_DFLASH2_REPO", "").strip() or None,
             model_name=env.get("BASALT_MODEL_ALIAS", "Qwen4-35B-A3B").strip() or "Qwen4-35B-A3B",
             keep_sources=_parse_bool(env.get("BASALT_KEEP_SOURCES", "false"), "BASALT_KEEP_SOURCES"),
             hf_token=env.get("HF_TOKEN", "").strip() or None,
+            ms_token=env.get("MODELSCOPE_API_TOKEN", "").strip() or None,
         )
         print(
-            f"[qwen4-ctl] BASALT_AUTO_DOWNLOAD=true: building {model_path} from "
-            f"{request.gguf_repo} ({request.gguf_filename} + {request.mmproj_filename}) + {request.dflash2_repo}",
+            f"[qwen4-ctl] BASALT_AUTO_DOWNLOAD=true (source={download_source}): provisioning {model_path}",
             flush=True,
         )
-        return build_pack_from_huggingface(request)
+        return build_pack(request, env=env)
 
     raise FileNotFoundError(
         f"Model pack not found at {model_path}.\n"
         "Provide the pack using one of these methods:\n"
         "  1. Mount your models directory containing Qwen4-35B-A3B-Q4_K_M.basalt to /models\n"
-        "  2. Run with -e BASALT_AUTO_DOWNLOAD=true to download and pack from Hugging Face automatically\n"
+        "  2. Run with -e BASALT_AUTO_DOWNLOAD=true (auto-selects ModelScope in Mainland China or Hugging Face globally)\n"
         "  3. Run `docker compose run --rm qwen4 qwen4-ctl build-pack` once before starting the server\n"
         "  4. Set -e BASALT_PACK_URL=https://.../Qwen4-35B-A3B-Q4_K_M.basalt"
     )

@@ -39,6 +39,14 @@ def test_select_preset_auto_detects_rtx_4080_16gb() -> None:
     assert preset.idle_unload_seconds == 1800
 
 
+def test_select_preset_auto_detects_rtx_4060_ti_16gb() -> None:
+    hw = HardwareInfo(gpu_name="NVIDIA GeForce RTX 4060 Ti", vram_mib=16380, system_ram_mib=31978)
+    preset = select_preset("auto", hw)
+    assert preset.name == "rtx4080-16g"
+    assert preset.max_context == 262144
+    assert preset.lazy_load is True
+
+
 def test_select_preset_auto_detects_12gb_card() -> None:
     hw = HardwareInfo(gpu_name="NVIDIA GeForce RTX 4070 SUPER", vram_mib=12282, system_ram_mib=32768)
     preset = select_preset("auto", hw)

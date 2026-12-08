@@ -78,7 +78,7 @@ register_preset(
 register_preset(
     HardwarePreset(
         name="rtx4080-16g",
-        description="NVIDIA GeForce RTX 4080 / 4070 Ti SUPER 16 GB preset (Ada sm_89)",
+        description="NVIDIA GeForce RTX 4080 / 4070 Ti SUPER / 4060 Ti 16 GB preset (Ada sm_89)",
         min_vram_mib=15000,
         max_context=262144,
         kv_mode="k8v4",

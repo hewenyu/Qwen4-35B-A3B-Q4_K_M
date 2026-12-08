@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import pytest
 
 from qwen4_basalt.cli import main
-from qwen4_basalt.entrypoint import prepare_api_key_args, prepare_runtime, seed_expert_profile
+from qwen4_basalt.entrypoint import ensure_model_pack, prepare_api_key_args, prepare_runtime, seed_expert_profile
 from tests.test_pack_manager import _write_synthetic_pack
 
 
@@ -99,4 +100,12 @@ def test_cli_unload_posts_to_v1_unload(monkeypatch) -> None:
     rc = main(["unload", "--url", "http://127.0.0.1:18080/"])
     assert rc == 0
     assert called == [("POST", "http://127.0.0.1:18080/v1/unload")]
+
+
+def test_ensure_model_pack_rejects_invalid_download_source(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="Invalid BASALT_DOWNLOAD_SOURCE"):
+        ensure_model_pack(
+            tmp_path / "missing.basalt",
+            {"BASALT_AUTO_DOWNLOAD": "true", "BASALT_DOWNLOAD_SOURCE": "unknown-mirror"},
+        )
 

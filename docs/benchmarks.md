@@ -9,18 +9,18 @@ All figures below are measured on real NVIDIA Ada Lovelace (`sm_89`) hardware ru
 
 ## Hardware comparison matrix
 
-| Dimension | NVIDIA L4 24 GB (Cloud Server, 72W TDP) | GeForce RTX 4080 16 GB (Desktop, 320W TDP) |
-|---|---|---|
-| Host Environment | Google Colab L4 (`Ubuntu 24.04.4`, Driver `580.82.07`, 12-vCPU Xeon, `52 GiB` RAM, PCIe Gen3 x16) | Windows 11 (`Ryzen 5 5600X` 6C, `32 GiB` DDR4-3200, PCIe Gen4 x16 NVMe) |
-| GPU Memory Bandwidth / Power | `300 GB/s` GDDR6 · `67.6 W / 72.0 W` (power-capped) | `716.8 GB/s` GDDR6X · `320 W` |
-| VRAM Expert Residency | **`10,240 / 10,240` (`100.0%`, `18,600 MiB`)** resident in VRAM | **`6,530 / 10,240` (`63.8%`)** in VRAM + `17.36 GiB` pinned RAM |
-| Loaded VRAM Footprint | `21,504 MiB / 23,034 MiB` (`1,530 MiB` free) | `15,428 MiB / 16,376 MiB` (`621–701 MiB` free) |
-| GPU Expert Hit Rate (`~37K–53K` ctx) | **`99.8%`** (`pcie=0.0%`, zero SSD expert spill) | **`96.1%–97.7%`** (zero SSD expert spill) |
-| Cold Prefill Throughput | `14.1K`: **`2,846.5 tok/s`** · `53.0K`: **`2,872.8 tok/s`** (72W TDP cap) | `9.3K`: **`5,740–6,667 tok/s`** · `38.4K`: **`7,571–7,719 tok/s`** |
-| Decode Throughput (Short / `~14K`) | **`143.8–160.6 tok/s`** (`acc=77%–100%`, `dl=5.1–5.6`) | **`143.0–205.7 tok/s`** |
-| Decode Throughput (`~37K–53K` ctx) | `53.0K` ctx: **`65.2 tok/s`** (`acc=48%`) | `37K–38K` ctx: **`154.0` (cold) – `204.2` (warm) `tok/s`** |
-| Multi-Turn Prefix Cache Hit | `14,167 / 14,192` (**`99.8%`**, **`0.14s`** prompt read, `0.2s` TTFT) | `9.6K`: **`99.7%`** (`0.1s` TTFT) · `4.1K`: **`99.5%`** (`0.15s` total) |
-| Multimodal Image + FFmpeg Video | Image (`2,083` tok): **`1,446.4 tok/s`** pp / **`97.3 tok/s`** tg · Video (`8,235` tok, FFmpeg `libavformat.so.60`): **`2,697.4 tok/s`** pp / **`88.8 tok/s`** tg | Image + FFmpeg 8 (`avformat-62.dll`) dynamic GPU Vision active |
+| Dimension | NVIDIA L4 24 GB (Cloud Server, 72W TDP) | GeForce RTX 4080 16 GB (Desktop, 320W TDP) | GeForce RTX 4060 Ti 16 GB (Cloud Pod, 165W TDP) |
+|---|---|---|---|
+| Host Environment | Google Colab L4 (`Ubuntu 24.04.4`, Driver `580.82.07`, 12-vCPU Xeon, `52 GiB` RAM, PCIe Gen3 x16) | Windows 11 (`Ryzen 5 5600X` 6C, `32 GiB` DDR4-3200, PCIe Gen4 x16 NVMe) | Lium `gentle-matrix-75` (`Ubuntu 24.04` DinD, Driver `580.178.04`, 11-vCPU AVX2, `31 GiB` RAM, PCIe Gen4 x8) |
+| GPU Memory Bandwidth / Power | `300 GB/s` GDDR6 · `67.6 W / 72.0 W` (power-capped) | `716.8 GB/s` GDDR6X · `320 W` | `288.0 GB/s` GDDR6 (128-bit) · `87 W / 165 W` |
+| VRAM Expert Residency | **`10,240 / 10,240` (`100.0%`, `18,600 MiB`)** resident in VRAM | **`6,530 / 10,240` (`63.8%`)** in VRAM + `17.36 GiB` pinned RAM | **`6,803 / 10,240` (`66.4%`, `12.07 GiB`)** in VRAM + `16.36 GiB` pinned RAM (`elastic KV` `32K..256K`) |
+| Loaded VRAM Footprint | `21,504 MiB / 23,034 MiB` (`1,530 MiB` free) | `15,428 MiB / 16,376 MiB` (`621–701 MiB` free) | `15,247 MiB / 16,380 MiB` (`1,133 MiB` free; `1 MiB` after `/v1/unload`) |
+| GPU Expert Hit Rate | **`99.8%`** (`pcie=0.0%`, zero SSD expert spill) | **`96.1%–97.7%`** (zero SSD expert spill) | **`95.0%–97.7%`** (`90.9%` on `29.2K` cold prefill, `pcie=0.0%`) |
+| Cold Prefill Throughput | `14.1K`: **`2,846.5 tok/s`** · `53.0K`: **`2,872.8 tok/s`** (72W TDP cap) | `9.3K`: **`5,740–6,667 tok/s`** · `38.4K`: **`7,571–7,719 tok/s`** | `29.2K` (`29,241` tok): **`1,652 tok/s`** avg (**`2,259 tok/s`** peak) |
+| Decode Throughput (Short / `~14K`) | **`143.8–160.6 tok/s`** (`acc=77%–100%`, `dl=5.1–5.6`) | **`143.0–205.7 tok/s`** | **`67.4–90.5 tok/s`** (`acc=58%–93%`, `dl=2.8–4.1`) |
+| Decode Throughput (`~29K–53K` ctx) | `53.0K` ctx: **`65.2 tok/s`** (`acc=48%`) | `37K–38K` ctx: **`154.0` (cold) – `204.2` (warm) `tok/s`** | `29.2K` ctx: **`63.2 tok/s`** (`acc=65%`, `dl=3.7`) |
+| Multi-Turn Prefix Cache Hit | `14,167 / 14,192` (**`99.8%`**, **`0.14s`** prompt read, `0.2s` TTFT) | `9.6K`: **`99.7%`** (`0.1s` TTFT) · `4.1K`: **`99.5%`** (`0.15s` total) | `29,237 / 29,299` (**`99.8%`**, **`0.6s`** prompt read, `0.7s` TTFT, `12.6×` speedup) |
+| Multimodal Image + FFmpeg Video | Image (`2,083` tok): **`1,446.4 tok/s`** pp / **`97.3 tok/s`** tg · Video (`8,235` tok, FFmpeg `libavformat.so.60`): **`2,697.4 tok/s`** pp / **`88.8 tok/s`** tg | Image + FFmpeg 8 (`avformat-62.dll`) dynamic GPU Vision active | Image (`93` tok): **`51.8 tok/s`** tg · Video (`214` tok, FFmpeg 6): **`61.7 tok/s`** tg |
 
 > **RTX 4090 (24 GB, 450W, `1,008 GB/s` GDDR6X) scaling note:** RTX 4090 combines the L4's **`10,240 / 10,240` (`100%` VRAM expert residency)** with `3.36×` L4's memory bandwidth and PCIe 4.0 x16, eliminating both PCIe expert transfers at rest and L4's 72W power-cap throttle.
 
