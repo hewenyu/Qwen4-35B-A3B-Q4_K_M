@@ -114,7 +114,7 @@ RUN apt-get update \
         libswscale7 \
         python3 \
     && ln -sfn "/usr/local/cuda-${CUDA_DOT_VERSION}" /usr/local/cuda \
-    && printf "/usr/local/nvidia/lib\n/usr/local/nvidia/lib64\n/usr/local/cuda/lib64\n" > /etc/ld.so.conf.d/nvidia.conf \
+    && printf "/usr/local/nvidia/lib\n/usr/local/nvidia/lib64\n/usr/local/cuda/lib64\n/usr/local/cuda/targets/x86_64-linux/lib\n" > /etc/ld.so.conf.d/nvidia.conf \
     && mkdir -p /opt/basalt /data/profiles /models
 
 COPY --from=builder /opt/basalt/.venv                /opt/basalt/.venv

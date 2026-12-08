@@ -5,6 +5,10 @@ on:
     branches: [master, main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
   packages: write
@@ -38,16 +42,20 @@ jobs:
   build-and-measure-single-layer-image:
     runs-on: ubuntu-24.04
     steps:
+      - name: Free unused runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
       - uses: actions/checkout@v7
 
-      - uses: docker/setup-buildx-action@v4
-
       - name: Build single-layer sm_89 runtime image
+        env:
+          DOCKER_BUILDKIT: "1"
         run: |
-          docker buildx build \
+          docker build \
             --platform linux/amd64 \
             --target runtime \
-            --load \
             -t qwen4-basalt:sm89 \
             .
 
