@@ -166,7 +166,8 @@ ENV PATH=/opt/basalt/.venv/bin:/opt/basalt/bin:/usr/local/nvidia/bin:/usr/local/
     HOME=/data \
     PYTHONUNBUFFERED=1 \
     HF_XET_HIGH_PERFORMANCE=1 \
-    BASALT_PORT=18080
+    BASALT_PORT=18080 \
+    BASALT_MAX_CONTEXT=262144
 
 WORKDIR /opt/basalt
 EXPOSE 18080
@@ -192,7 +193,8 @@ ENV PATH=/opt/basalt/.venv/bin:/opt/basalt/bin:/usr/local/nvidia/bin:/usr/local/
     HOME=/data \
     PYTHONUNBUFFERED=1 \
     HF_XET_HIGH_PERFORMANCE=1 \
-    BASALT_PORT=18080
+    BASALT_PORT=18080 \
+    BASALT_MAX_CONTEXT=262144
 
 WORKDIR /opt/basalt
 EXPOSE 18080

@@ -12,7 +12,7 @@
 | `rtx4090-24g` | GeForce RTX 4090 | 24 GB | `262144` | `k8v4` | `700` | `0.0` | `8` | `false` | off |
 | `rtx4080-16g` | GeForce RTX 4080 / 4070 Ti SUPER | 16 GB | `262144` | `k8v4` | `700` | `0.0` | `8` | `true` | `1800s` |
 | `rtx4070-12g` | GeForce RTX 4070 / 4070 SUPER | 12 GB | `262144` | `k8v4` | `500` | `0.0` | `8` | `true` | `1800s` |
-| `l40s-48g` | NVIDIA L40 / L40S / RTX 6000 Ada | 48 GB | `524288` | `k8v4` | `700` | `0.0` | `8` | `false` | off |
+| `l40s-48g` | NVIDIA L40 / L40S / RTX 6000 Ada | 48 GB | `262144` | `k8v4` | `700` | `0.0` | `8` | `false` | off |
 
 Reference static files for the primary targets live in [`config/basalt_config.l4-24g.json`](../config/basalt_config.l4-24g.json), [`config/basalt_config.rtx4090-24g.json`](../config/basalt_config.rtx4090-24g.json), and [`config/basalt_config.rtx4080-16g.json`](../config/basalt_config.rtx4080-16g.json).
 
@@ -27,7 +27,7 @@ Reference static files for the primary targets live in [`config/basalt_config.l4
 | `BASALT_MODEL_ALIAS` | `Qwen4-35B-A3B` | Model identifier reported by `/v1/models` |
 | `BASALT_GPU` | `0` | Container-visible GPU index (`"0"`, `"0,1"`, or `"all"`) |
 | `BASALT_GPU_MODE` | unset | Multi-GPU execution mode (`peer` or `split`); required when `BASALT_GPU` names multiple cards |
-| `BASALT_MAX_CONTEXT` | preset | Context capacity in tokens (`262144` = 256K; native ceiling `1048576`) |
+| `BASALT_MAX_CONTEXT` | `262144` | Default `256K` (`262,144`) elastic KV context capacity in tokens (native ceiling `1048576`) |
 | `BASALT_KV` | `k8v4` | KV cache format (`k8v4`, `int8`, `q4_0`, `fp16`). `BASALT_PARALLEL > 1` requires `int8` |
 | `BASALT_SPEC` | `8` | Speculative verification window for embedded `DFlash2` drafter (`0` disables drafting) |
 | `BASALT_PREFILL_CPU_SHARE` | `0.0` | Fraction of streamed prompt experts computed on CPU (`0.0` streams 100% on GPU over PCIe) |

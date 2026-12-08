@@ -49,7 +49,7 @@ def test_select_preset_auto_detects_48gb_card() -> None:
     hw = HardwareInfo(gpu_name="NVIDIA L40S", vram_mib=46068, system_ram_mib=131072)
     preset = select_preset("auto", hw)
     assert preset.name == "l40s-48g"
-    assert preset.max_context == 524288
+    assert preset.max_context == 262144
 
 
 def test_select_preset_rejects_unknown_name() -> None:

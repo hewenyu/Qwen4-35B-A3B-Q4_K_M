@@ -116,7 +116,7 @@ register_preset(
         name="l40s-48g",
         description="NVIDIA L40 / L40S / RTX 6000 Ada 48 GB preset (Ada sm_89)",
         min_vram_mib=44000,
-        max_context=524288,
+        max_context=262144,
         kv_mode="k8v4",
         vram_reserve_mib=700,
         prefill_cpu_share=0.0,
