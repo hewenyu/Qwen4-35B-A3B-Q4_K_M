@@ -1,0 +1,54 @@
+# Measured Benchmarks (`Qwen4-35B-A3B-Q4_K_M.basalt`)
+
+All figures below are measured on real NVIDIA Ada Lovelace (`sm_89`) hardware running `KurrynDev13/Basalt-Ada` (`commit 45fdef3656`, `-DCMAKE_CUDA_ARCHITECTURES=89 -DBASALT_MODELS=qwen4exp`) with the identical `37.36 GiB` (`40,114,040,782` bytes) v2 model pack:
+
+- **Main model + `Q5_1` Engram**: `dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF` (`Qwen4-35B-A3B-Q4_K_M.gguf`, `34.88 GiB`)
+- **Vision + Video projector**: `mmproj-Qwen4-35B-A3B-BF16.gguf` (`861.00 MiB` `vision/mmproj` + `10.44 MiB` `vision/text_vocab`)
+- **Speculative drafter**: `RadixArk/Qwen4-35B-A3B-Dflash2` (`514.88 MiB` `Q8_0` `dflash2/data`, `--spec 8`, 100% mathematically lossless)
+- **Context & KV**: `262,144` (256K) elastic `k8v4` (`INT8` keys + Hadamard `Q4_0` values, `816 B/cell`), `--prefill-cpu-share 0.0`
+
+## Hardware comparison matrix
+
+| Dimension | NVIDIA L4 24 GB (Cloud Server, 72W TDP) | GeForce RTX 4080 16 GB (Desktop, 320W TDP) |
+|---|---|---|
+| Host Environment | Google Colab L4 (`Ubuntu 24.04.4`, Driver `580.82.07`, 12-vCPU Xeon, `52 GiB` RAM, PCIe Gen3 x16) | Windows 11 (`Ryzen 5 5600X` 6C, `32 GiB` DDR4-3200, PCIe Gen4 x16 NVMe) |
+| GPU Memory Bandwidth / Power | `300 GB/s` GDDR6 · `67.6 W / 72.0 W` (power-capped) | `716.8 GB/s` GDDR6X · `320 W` |
+| VRAM Expert Residency | **`10,240 / 10,240` (`100.0%`, `18,600 MiB`)** resident in VRAM | **`6,530 / 10,240` (`63.8%`)** in VRAM + `17.36 GiB` pinned RAM |
+| Loaded VRAM Footprint | `21,504 MiB / 23,034 MiB` (`1,530 MiB` free) | `15,428 MiB / 16,376 MiB` (`621–701 MiB` free) |
+| GPU Expert Hit Rate (`~37K–53K` ctx) | **`99.8%`** (`pcie=0.0%`, zero SSD expert spill) | **`96.1%–97.7%`** (zero SSD expert spill) |
+| Cold Prefill Throughput | `14.1K`: **`2,846.5 tok/s`** · `53.0K`: **`2,872.8 tok/s`** (72W TDP cap) | `9.3K`: **`5,740–6,667 tok/s`** · `38.4K`: **`7,571–7,719 tok/s`** |
+| Decode Throughput (Short / `~14K`) | **`143.8–160.6 tok/s`** (`acc=77%–100%`, `dl=5.1–5.6`) | **`143.0–205.7 tok/s`** |
+| Decode Throughput (`~37K–53K` ctx) | `53.0K` ctx: **`65.2 tok/s`** (`acc=48%`) | `37K–38K` ctx: **`154.0` (cold) – `204.2` (warm) `tok/s`** |
+| Multi-Turn Prefix Cache Hit | `14,167 / 14,192` (**`99.8%`**, **`0.14s`** prompt read, `0.2s` TTFT) | `9.6K`: **`99.7%`** (`0.1s` TTFT) · `4.1K`: **`99.5%`** (`0.15s` total) |
+| Multimodal Image + FFmpeg Video | Image (`2,083` tok): **`1,446.4 tok/s`** pp / **`97.3 tok/s`** tg · Video (`8,235` tok, FFmpeg `libavformat.so.60`): **`2,697.4 tok/s`** pp / **`88.8 tok/s`** tg | Image + FFmpeg 8 (`avformat-62.dll`) dynamic GPU Vision active |
+
+> **RTX 4090 (24 GB, 450W, `1,008 GB/s` GDDR6X) scaling note:** RTX 4090 combines the L4's **`10,240 / 10,240` (`100%` VRAM expert residency)** with `3.36×` L4's memory bandwidth and PCIe 4.0 x16, eliminating both PCIe expert transfers at rest and L4's 72W power-cap throttle.
+
+## Detailed NVIDIA L4 24 GB workload breakdown
+
+| Workload | Endpoint | Prompt Tokens | Generated Tokens | Prefill Speed | Decode Speed | DFlash2 Acceptance (`acc` / `dl`) | TTFT |
+|---|---|---:|---:|---:|---:|---|---:|
+| Python 3.12 LRU+TTL Code + Tests | `POST /v1/chat/completions` | `65` | `512` | `248.6 tok/s` | **`143.8 tok/s`** | `77%` (`412/538`) · `dl=5.1` | `0.3s` |
+| Math Reasoning (`effort="low"`) | `POST /v1/responses` | `48` | `384` | `240.0 tok/s` | **`147.3 tok/s`** | `79%` · `dl=5.2` | `0.2s` |
+| Chinese Systems Analysis | `POST /v1/messages` | `66` | `384` | `220.0 tok/s` | **`94.6 tok/s`** | `53%` · `dl=2.7` | `0.3s` |
+| Structured JSON Schema (`json_object`) | `POST /v1/chat/completions` | `62` | `53` | `155.0 tok/s` | **`124.3 tok/s`** | `74%` · `dl=3.8` | `0.4s` |
+| `14.1K` Cold Needle Recall (`PASS`) | `POST /v1/chat/completions` | `14,140` | `28` | **`2,846.5 tok/s`** | **`160.6 tok/s`** | `100%` (`24/24`) · `dl=5.6` | `5.0s` |
+| `14.2K` Cached Multi-Turn (`14,167c`) | `POST /v1/chat/completions` | `14,192` | `2` | `0.14s` cached | `35.8 tok/s` | `40%` · `dl=1.0` | **`0.2s`** |
+| `53.0K` Cold Long-Context Summary | `POST /v1/chat/completions` | `52,958` | `116` | **`2,872.8 tok/s`** | **`65.2 tok/s`** | `48%` (`60/125`) · `dl=2.0` | `18.5s` |
+| Dynamic GPU Vision (PNG `4-quant` chart) | `POST /v1/chat/completions` | `2,083` | `129` | **`1,446.4 tok/s`** | **`97.3 tok/s`** | `64%` (`86/135`) · `dl=2.9` | `1.5s` |
+| Dynamic GPU Video (MP4 `8` frames, FFmpeg) | `POST /v1/chat/completions` | `8,235` | `100` | **`2,697.4 tok/s`** | **`88.8 tok/s`** | `56%` (`64/114`) · `dl=2.6` | `3.2s` |
+| 16 GB VRAM Tier Calibration (`6,530` slots) | `POST /v1/chat/completions` | `43–51` | `256` | `158–203 tok/s` | **`119.7–141.7 tok/s`** | `78%–80%` · `dl=4.0–5.3` (`hit: 68.0% -> 94.4%`) | `0.3s` |
+| On-Demand VRAM Release | `POST /v1/unload` | — | — | — | **`0 MiB` GPU VRAM** | Instant engine unload, auto-reloads on next request | — |
+
+## `.basalt` v2 section inventory (`37.36 GiB` / `40,114,040,782` bytes)
+
+| Section | Offset (Bytes) | Size (MiB) | Purpose |
+|---|---:|---:|---|
+| `tokenizer/*` (5 sections) | `2,097,152` | `9.39 MiB` | Chat template, merges, token types, vocabulary |
+| `dense` + `dense.index` | `18,874,368` | `772.22 MiB` | Dense attention, GDN, router, and norm weights |
+| `experts` + `experts.layout` | `832,569,344` | `18,600.00 MiB` | `10,240` (`40 × 256`) `Q4_K_M` MoE routed experts |
+| `gguf` | `20,338,180,096` | `17,104.30 MiB` | `Q5_1` 160M-row Engram (`per_layer_token_embd`), embeddings, `Q6_K` LM head |
+| `hc8` | `38,275,121,152` | `346.94 MiB` | 8-bit hyper-connection matrices |
+| `vision/mmproj` + `vision/text_vocab` | `38,640,025,600` | `871.44 MiB` | Lossless `BF16` dynamic image & video projector |
+| `dflash2/data` | `39,564,869,632` | `514.88 MiB` | `85` `Q8_0`/`BF16`/`F32` `RadixArk/DFlash2` block-diffusion draft tensors |
+| `meta` | `40,105,934,848` | `7.73 MiB` | `BASALTMF` v2 JSON metadata, conversions, sampling defaults, SHA-256 index |

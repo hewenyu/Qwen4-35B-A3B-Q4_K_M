@@ -1,0 +1,9 @@
+{
+  "//": "Word ceilings for standing documents, checked by scripts/governance/verify-doc-budgets.mjs.",
+  "AGENTS.md": 1200,
+  "**/AGENTS.md": 600,
+  "docs/**/*.md": 2500,
+  "docs/AGENTS.md": 600,
+  "docs/architecture.md": 2400,
+  ".agents/notes/README.md": 900
+}

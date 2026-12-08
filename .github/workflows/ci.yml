@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  verify-control-plane-and-governance:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install package and pytest
+        run: pip install -e ".[dev]"
+
+      - name: Run unit tests
+        run: pytest -v
+
+      - name: Run governance checks
+        run: |
+          node scripts/governance/verify-doc-budgets.mjs
+          node scripts/governance/verify-agent-notes.mjs
+          node scripts/governance/verify-md-links.mjs
+
+  build-and-measure-single-layer-image:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build single-layer sm_89 runtime image
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --target runtime \
+            --load \
+            -t qwen4-basalt:sm89 \
+            .
+
+      - name: Verify single-layer invariant and runtime linkage
+        run: bash scripts/verify-single-layer.sh qwen4-basalt:sm89
+
+      - name: Measure uncompressed, compressed, and component sizes
+        run: |
+          set -euo pipefail
+          RAW_BYTES="$(docker image inspect qwen4-basalt:sm89 --format '{{.Size}}')"
+          RAW_MIB="$(awk "BEGIN {printf \"%.1f\", ${RAW_BYTES}/1048576}")"
+          RAW_GIB="$(awk "BEGIN {printf \"%.2f\", ${RAW_BYTES}/1073741824}")"
+          LAYERS="$(docker image inspect qwen4-basalt:sm89 --format '{{len .RootFS.Layers}}')"
+
+          GZ_BYTES="$(docker save qwen4-basalt:sm89 | gzip -1 -c | wc -c | tr -d ' ')"
+          GZ_MIB="$(awk "BEGIN {printf \"%.1f\", ${GZ_BYTES}/1048576}")"
+          GZ_GIB="$(awk "BEGIN {printf \"%.2f\", ${GZ_BYTES}/1073741824}")"
+
+          echo "============================================================"
+          echo "SINGLE-LAYER IMAGE SIZE REPORT (qwen4-basalt:sm89)"
+          echo "  RootFS Layer Count : ${LAYERS}"
+          echo "  Uncompressed Size  : ${RAW_GIB} GiB (${RAW_MIB} MiB / ${RAW_BYTES} bytes)"
+          echo "  Compressed (gzip)  : ${GZ_GIB} GiB (${GZ_MIB} MiB / ${GZ_BYTES} bytes)"
+          echo "============================================================"
+          docker images qwen4-basalt:sm89
+
+          echo "--- Internal Directory Breakdown ---"
+          docker run --rm --entrypoint /bin/sh qwen4-basalt:sm89 -c '
+            du -sh /opt/basalt /opt/basalt/bin /opt/basalt/.venv /usr/local/cuda-13.5 /usr/lib/x86_64-linux-gnu 2>/dev/null || true
+          '
+
+          {
+            echo "## Single-Layer Image Size Report (\`qwen4-basalt:sm89\`)"
+            echo ""
+            echo "| Metric | Value |"
+            echo "|---|---|"
+            echo "| **RootFS Layers** | \`${LAYERS}\` |"
+            echo "| **Uncompressed RootFS Size** | **${RAW_GIB} GiB** (\`${RAW_MIB} MiB\`) |"
+            echo "| **Compressed Pull / Archive Size (gzip)** | **${GZ_GIB} GiB** (\`${GZ_MIB} MiB\`) |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Log in to GHCR on default branch
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push verified single-layer image to GHCR
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')
+        run: |
+          OWNER_LC="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          docker tag qwen4-basalt:sm89 "ghcr.io/${OWNER_LC}/qwen4-35b-a3b-q4_k_m:sm89"
+          docker tag qwen4-basalt:sm89 "ghcr.io/${OWNER_LC}/qwen4-35b-a3b-q4_k_m:latest"
+          docker push "ghcr.io/${OWNER_LC}/qwen4-35b-a3b-q4_k_m:sm89"
+          docker push "ghcr.io/${OWNER_LC}/qwen4-35b-a3b-q4_k_m:latest"

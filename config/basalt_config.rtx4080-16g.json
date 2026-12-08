@@ -1,0 +1,32 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "/models/Qwen4-35B-A3B-Q4_K_M.basalt",
+      "alias": "Qwen4-35B-A3B",
+      "gpu": "0",
+      "vision": "dynamic",
+      "video-max-tokens": 8192,
+      "fit-max-tokens": true,
+      "idle-unload": 1800
+    }
+  ],
+  "engine": {
+    "max-context": 262144,
+    "kv": "k8v4",
+    "spec": 8,
+    "prefill-cpu-share": 0.0,
+    "vram-reserve-mib": 700,
+    "conversation-cache-mib": 2048,
+    "conversation-cache-disk-mib": 16384,
+    "expert-profile-save": "/data/profiles/qwen4exp-40x256.prof",
+    "expert-profile": "/data/profiles/qwen4exp-40x256.prof"
+  },
+  "server": {
+    "port": 18080,
+    "allowed-host": [
+      "*"
+    ],
+    "lazy": true
+  }
+}

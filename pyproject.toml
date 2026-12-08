@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qwen4-basalt"
+version = "0.1.0"
+description = "Hardware-aware control plane and single-layer Ada (sm_89) Docker deployment for Qwen4-35B-A3B on Basalt-Ada"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [
+  { name = "hewenyu" }
+]
+dependencies = []
+
+[project.optional-dependencies]
+download = [
+  "huggingface_hub>=1.0.0",
+  "hf-xet>=1.0.0",
+  "numpy>=1.26.0",
+]
+dev = [
+  "pytest>=8.0.0",
+]
+
+[project.scripts]
+qwen4-ctl = "qwen4_basalt.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra"

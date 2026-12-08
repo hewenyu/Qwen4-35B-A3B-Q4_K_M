@@ -1,0 +1,46 @@
+services:
+  qwen4:
+    image: ${QWEN4_IMAGE:-ghcr.io/hewenyu/qwen4-35b-a3b-q4_k_m:sm89}
+    build:
+      context: .
+      target: runtime
+    container_name: qwen4-basalt
+    restart: unless-stopped
+    ipc: host
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    ports:
+      - "${BASALT_PORT:-18080}:${BASALT_PORT:-18080}"
+    environment:
+      BASALT_PRESET: ${BASALT_PRESET:-auto}
+      BASALT_PORT: ${BASALT_PORT:-18080}
+      BASALT_MODEL_PATH: ${BASALT_MODEL_PATH:-/models/Qwen4-35B-A3B-Q4_K_M.basalt}
+      BASALT_MODEL_ALIAS: ${BASALT_MODEL_ALIAS:-Qwen4-35B-A3B}
+      BASALT_GPU: ${BASALT_GPU:-0}
+      BASALT_MAX_CONTEXT: ${BASALT_MAX_CONTEXT:-}
+      BASALT_KV: ${BASALT_KV:-}
+      BASALT_SPEC: ${BASALT_SPEC:-}
+      BASALT_PREFILL_CPU_SHARE: ${BASALT_PREFILL_CPU_SHARE:-}
+      BASALT_VRAM_RESERVE_MIB: ${BASALT_VRAM_RESERVE_MIB:-}
+      BASALT_CONVERSATION_CACHE_MIB: ${BASALT_CONVERSATION_CACHE_MIB:-}
+      BASALT_CONVERSATION_CACHE_DISK_MIB: ${BASALT_CONVERSATION_CACHE_DISK_MIB:-}
+      BASALT_VISION: ${BASALT_VISION:-}
+      BASALT_LAZY: ${BASALT_LAZY:-}
+      BASALT_IDLE_UNLOAD: ${BASALT_IDLE_UNLOAD:-}
+      BASALT_IDLE_SLEEP: ${BASALT_IDLE_SLEEP:-}
+      BASALT_AUTO_DOWNLOAD: ${BASALT_AUTO_DOWNLOAD:-false}
+      BASALT_PACK_URL: ${BASALT_PACK_URL:-}
+      BASALT_API_KEY: ${BASALT_API_KEY:-}
+      HF_TOKEN: ${HF_TOKEN:-}
+    volumes:
+      - ${MODELS_DIR:-./models}:/models
+      - ${DATA_DIR:-./data}:/data
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${HOST_GPU_ID:-0}"]
+              capabilities: [gpu, compute, utility, video]
