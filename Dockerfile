@@ -169,7 +169,6 @@ ENV PATH=/opt/basalt/.venv/bin:/opt/basalt/bin:/usr/local/nvidia/bin:/usr/local/
     BASALT_PORT=18080 \
     BASALT_MAX_CONTEXT=262144
 
-WORKDIR /opt/basalt
 EXPOSE 18080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \
@@ -196,7 +195,6 @@ ENV PATH=/opt/basalt/.venv/bin:/opt/basalt/bin:/usr/local/nvidia/bin:/usr/local/
     BASALT_PORT=18080 \
     BASALT_MAX_CONTEXT=262144
 
-WORKDIR /opt/basalt
 EXPOSE 18080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \

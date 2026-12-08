@@ -47,6 +47,8 @@ jobs:
           docker buildx build \
             --platform linux/amd64 \
             --target runtime \
+            --cache-from type=gha \
+            --cache-to type=gha,mode=max \
             --load \
             -t qwen4-basalt:sm89 \
             .
