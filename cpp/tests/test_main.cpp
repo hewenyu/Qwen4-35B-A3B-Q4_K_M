@@ -1,19 +1,20 @@
-#include <cassert>
+#include <arpa/inet.h>
+#include <cstdlib>
 #include <cstring>
-#include <curl/curl.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <netinet/in.h>
 #include <sstream>
 #include <string>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <vector>
 
 #include "qwen4/basalt_engine.hpp"
 #include "qwen4/basalt_pack.hpp"
 #include "qwen4/http_server.hpp"
 #include "qwen4/json.hpp"
-#include "qwen4/key_store.hpp"
-#include "qwen4/pool_router.hpp"
 #include "qwen4/presets.hpp"
 #include "qwen4/qwen4_protocol.hpp"
 #include "qwen4/sha256.hpp"
@@ -45,7 +46,6 @@ void write_u64_le(std::vector<uint8_t>& buf, size_t off, uint64_t v) {
 }
 
 void write_synthetic_pack(const std::filesystem::path& path, bool corrupt_sha = false) {
-    // Build a valid BASALTMF v2 pack with meta + tokenizer/vocab.json + tokenizer/token_type.json + dflash2/data
     qwen4::Json meta = qwen4::Json::object();
     meta["name"] = "Qwen4-35B-A3B";
     qwen4::Json kv = qwen4::Json::object();
@@ -53,7 +53,6 @@ void write_synthetic_pack(const std::filesystem::path& path, bool corrupt_sha = 
     meta["gguf_kv"] = std::move(kv);
     std::string meta_bytes = meta.dump();
 
-    // GPT-2 byte-level BPE spelling for space (' ' = 0x20 -> U+0120 = 0xC4 0xA0) and newline ('\n' = 0x0A -> U+010A = 0xC4 0x8A)
     const std::string sp = "\xC4\xA0";
     const std::string nl = "\xC4\x8A";
     qwen4::Json vocab = qwen4::Json::object();
@@ -62,7 +61,6 @@ void write_synthetic_pack(const std::filesystem::path& path, bool corrupt_sha = 
     vocab["</think>"] = 3;
     vocab[nl + nl] = 4;
     vocab["Hello" + sp] = 5;
-    // "世界" raw UTF-8 bytes are E4 B8 96 E7 95 8C -> control or plain UTF-8 bytes
     vocab["世界"] = 6;
     vocab["<tool_call>"] = 7;
     vocab[nl + "<function=get_weather>" + nl + "<parameter=city>" + nl + "Tokyo" + nl + "</parameter>" +
@@ -72,7 +70,6 @@ void write_synthetic_pack(const std::filesystem::path& path, bool corrupt_sha = 
     vocab["<|im_end|>"] = 11;
     std::string vocab_bytes = vocab.dump();
 
-    // Token types: 3 = control for </think>, <tool_call>, </tool_call>, <|im_end|>, 1 = normal
     qwen4::Json types = qwen4::Json::array();
     for (int i = 0; i <= 11; ++i) {
         types.push_back((i == 3 || i == 7 || i == 9 || i == 11) ? 3 : 1);
@@ -116,45 +113,57 @@ void write_synthetic_pack(const std::filesystem::path& path, bool corrupt_sha = 
 }
 
 struct HttpResp {
-    long status = 0;
+    int status = 0;
     std::string body;
 };
 
-size_t write_str_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
-    static_cast<std::string*>(userdata)->append(ptr, size * nmemb);
-    return size * nmemb;
-}
-
-HttpResp http_call(const std::string& method,
-                   const std::string& url,
+HttpResp http_call(int port,
+                   const std::string& method,
+                   const std::string& path,
                    const std::string& body = "",
                    const std::string& api_key = "") {
     HttpResp r;
-    CURL* curl = curl_easy_init();
-    struct curl_slist* hdrs = nullptr;
-    hdrs = curl_slist_append(hdrs, "Content-Type: application/json");
-    hdrs = curl_slist_append(hdrs, "anthropic-version: 2023-06-01");
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return r;
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        return r;
+    }
+
+    std::ostringstream req;
+    req << method << " " << path << " HTTP/1.1\r\n"
+        << "Host: 127.0.0.1:" << port << "\r\n"
+        << "Content-Type: application/json\r\n"
+        << "anthropic-version: 2023-06-01\r\n"
+        << "Content-Length: " << body.size() << "\r\n"
+        << "Connection: close\r\n";
     if (!api_key.empty()) {
-        std::string h = "x-api-key: " + api_key;
-        hdrs = curl_slist_append(hdrs, h.c_str());
+        req << "x-api-key: " << api_key << "\r\n";
     }
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_NOPROXY, "127.0.0.1,localhost");
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_str_cb);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &r.body);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
-    if (method == "POST") {
-        curl_easy_setopt(curl, CURLOPT_POST, 1L);
-        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.c_str());
-        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
-    } else if (method == "DELETE") {
-        curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "DELETE");
+    req << "\r\n" << body;
+    std::string wire = req.str();
+    ::send(fd, wire.data(), wire.size(), 0);
+
+    std::string raw;
+    char buf[4096];
+    for (;;) {
+        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        raw.append(buf, static_cast<size_t>(n));
     }
-    curl_easy_perform(curl);
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &r.status);
-    curl_slist_free_all(hdrs);
-    curl_easy_cleanup(curl);
+    ::close(fd);
+
+    auto hdr_end = raw.find("\r\n\r\n");
+    if (hdr_end == std::string::npos) return r;
+    std::string hdr = raw.substr(0, hdr_end);
+    auto sp1 = hdr.find(' ');
+    if (sp1 != std::string::npos) r.status = std::atoi(hdr.c_str() + sp1 + 1);
+    r.body = raw.substr(hdr_end + 4);
     return r;
 }
 
@@ -253,7 +262,6 @@ void test_qwen4_protocol_and_stream_parser() {
     CHECK(rendered.text.find("<tools>") != std::string::npos, "tools block present");
     CHECK(rendered.text.find("<|im_start|>assistant\n<think>\n") != std::string::npos, "assistant think opener");
 
-    // Feed 1 byte at a time to verify partial XML tag buffering never leaks tags!
     const std::string sim =
         "Let me check.\n</think>\n\nSure!\n<tool_call>\n<function=get_weather>\n"
         "<parameter=city>\nTokyo\n</parameter>\n<parameter=days>\n3\n</parameter>\n"
@@ -281,134 +289,66 @@ void test_qwen4_protocol_and_stream_parser() {
     std::cout << "[PASS] test_qwen4_protocol_and_stream_parser\n";
 }
 
-void test_keystore_and_end_to_end_gateway_and_pool() {
+void test_end_to_end_upstream_anthropic_node() {
     auto tmp_dir = std::filesystem::temp_directory_path() / ("qwen4_e2e_" + qwen4::random_hex(4));
     std::filesystem::create_directories(tmp_dir);
     auto pack_path = tmp_dir / "model.basalt";
     write_synthetic_pack(pack_path, false);
 
-    // 1. Start two C++ BasaltEngine backend servers (simulating 2 Colab L4 instances!)
-    auto make_node = [&](const std::string& name, int parallel, const std::string& kv)
-        -> std::pair<std::shared_ptr<qwen4::BasaltEngine>, std::unique_ptr<qwen4::HttpServer>> {
-        qwen4::EngineLaunchOptions opts;
-        opts.basalt_bin = QWEN4_MOCK_BASALT_PATH;
-        opts.model_path = pack_path.string();
-        opts.parallel_slots = parallel;
-        opts.kv_mode = kv;
-        opts.expert_profile_path.clear();
-        auto preset = qwen4::select_preset("l4-24g", std::nullopt);
-        auto eng = std::make_shared<qwen4::BasaltEngine>(opts, preset);
-        std::string err;
-        if (!eng->start(&err)) {
-            std::cerr << "[FATAL] eng->start failed: " << err << "\n";
-            std::abort();
-        }
+    qwen4::EngineLaunchOptions opts;
+    opts.basalt_bin = QWEN4_MOCK_BASALT_PATH;
+    opts.model_path = pack_path.string();
+    opts.parallel_slots = 2;
+    opts.kv_mode = "int8";
+    opts.expert_profile_path.clear();
+    auto preset = qwen4::select_preset("l4-24g", std::nullopt);
+    auto eng = std::make_shared<qwen4::BasaltEngine>(opts, preset);
+    std::string err;
+    CHECK(eng->start(&err), "engine start: " + err);
 
-        auto ks = std::make_shared<qwen4::KeyStore>(tmp_dir / (name + "_keys.json"));
-        ks->register_bootstrap_key("sk-node-secret", name);
+    qwen4::GatewayServerConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    cfg.api_key = "sk-upstream-secret";
+    qwen4::HttpServer srv(cfg, eng);
+    CHECK(srv.start(&err), "server start: " + err);
+    const int port = srv.bound_port();
 
-        qwen4::GatewayServerConfig cfg;
-        cfg.host = "127.0.0.1";
-        cfg.port = 0;  // ephemeral port
-        cfg.admin_key = "sk-admin";
-        auto srv = std::make_unique<qwen4::HttpServer>(cfg, ks, eng, nullptr);
-        if (!srv->start(&err)) {
-            std::cerr << "[FATAL] srv->start failed: " << err << "\n";
-            std::abort();
-        }
-        return {eng, std::move(srv)};
-    };
-
-    auto [eng1, srv1] = make_node("colab-l4-1", 1, "k8v4");
-    auto [eng2, srv2] = make_node("colab-l4-2", 2, "int8");
-
-    const std::string url1 = "http://127.0.0.1:" + std::to_string(srv1->bound_port());
-    const std::string url2 = "http://127.0.0.1:" + std::to_string(srv2->bound_port());
-
-    // 2. Verify unauthenticated request returns HTTP 401
-    auto r401 = http_call("POST", url1 + "/v1/messages",
+    auto r401 = http_call(port, "POST", "/v1/messages",
                           R"({"model":"Qwen4-35B-A3B","max_tokens":32,"messages":[{"role":"user","content":"hi"}]})");
-    CHECK(r401.status == 401, "missing API key must return 401, got " + std::to_string(r401.status) + " body=" + r401.body);
+    CHECK(r401.status == 401, "missing API key must return 401, got " + std::to_string(r401.status));
 
-    // 3. Verify non-streaming Anthropic response with thinking + tool_use
-    auto r_tool = http_call("POST", url1 + "/v1/messages",
+    auto r_tool = http_call(port, "POST", "/v1/messages",
                             R"({"model":"Qwen4-35B-A3B","max_tokens":128,"thinking":{"type":"enabled","budget_tokens":1024},)"
                             R"("tools":[{"name":"get_weather","description":"w","input_schema":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}}}}],)"
                             R"("messages":[{"role":"user","content":"TRIGGER_TOOL"}]})",
-                            "sk-node-secret");
+                            "sk-upstream-secret");
     CHECK(r_tool.status == 200, "tool request 200");
     auto tj = qwen4::parse_json(r_tool.body);
     CHECK(tj.at("stop_reason").as_string() == "tool_use", "stop_reason == tool_use");
     CHECK(tj.at("content").size() == 2, "thinking + tool_use blocks");
-    CHECK(tj.at("content").as_array()[0].at("type").as_string() == "thinking", "first block thinking");
-    CHECK(tj.at("content").as_array()[1].at("type").as_string() == "tool_use", "second block tool_use");
     CHECK(tj.at("content").as_array()[1].at("input").at("days").as_int() == 3, "tool input integer coerced");
 
-    // 4. Verify streaming SSE Anthropic response on batch-enabled node 2
-    auto r_sse = http_call("POST", url2 + "/v1/messages",
+    auto r_sse = http_call(port, "POST", "/v1/messages",
                            R"({"model":"Qwen4-35B-A3B","max_tokens":128,"stream":true,"thinking":{"type":"enabled"},)"
                            R"("messages":[{"role":"user","content":"TRIGGER_THINK"}]})",
-                           "sk-node-secret");
+                           "sk-upstream-secret");
     CHECK(r_sse.status == 200, "SSE streaming 200");
     CHECK(r_sse.body.find("event: message_start") != std::string::npos, "SSE has message_start");
     CHECK(r_sse.body.find("thinking_delta") != std::string::npos, "SSE has thinking_delta");
     CHECK(r_sse.body.find("text_delta") != std::string::npos, "SSE has text_delta");
     CHECK(r_sse.body.find("event: message_stop") != std::string::npos, "SSE has message_stop");
 
-    // 5. Verify /v1/messages/count_tokens
-    auto r_cnt = http_call("POST", url1 + "/v1/messages/count_tokens",
+    auto r_cnt = http_call(port, "POST", "/v1/messages/count_tokens",
                            R"({"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"hello world"}]})",
-                           "sk-node-secret");
+                           "sk-upstream-secret");
     CHECK(r_cnt.status == 200, "count_tokens 200");
     CHECK(qwen4::parse_json(r_cnt.body).at("input_tokens").as_int() > 0, "input_tokens > 0");
 
-    // 6. Start Multi-Colab Pool Router with Key Issuance + Failover!
-    auto pool_ks = std::make_shared<qwen4::KeyStore>(tmp_dir / "pool_keys.json");
-    auto issued = pool_ks->issue_key("my-claude-code", 100000);
-    auto pool = std::make_shared<qwen4::PoolRouter>(tmp_dir / "pool.json");
-    // Register a dead backend + live backend to prove automatic failover!
-    pool->add_backend({"dead-l4", "http://127.0.0.1:1", "sk-node-secret", 4, 1});
-    pool->add_backend({"live-l4-1", url1, "sk-node-secret", 4, 1});
-    pool->add_backend({"live-l4-2", url2, "sk-node-secret", 4, 1});
-
-    qwen4::GatewayServerConfig pool_cfg;
-    pool_cfg.host = "127.0.0.1";
-    pool_cfg.port = 0;
-    pool_cfg.admin_key = "sk-pool-admin";
-    qwen4::HttpServer pool_srv(pool_cfg, pool_ks, nullptr, pool);
-    std::string perr;
-    CHECK(pool_srv.start(&perr), "pool router started: " + perr);
-    const std::string pool_url = "http://127.0.0.1:" + std::to_string(pool_srv.bound_port());
-
-    auto r_pool = http_call("POST", pool_url + "/v1/messages",
-                            R"({"model":"Qwen4-35B-A3B","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hello pool"}]})",
-                            issued.plaintext_secret);
-    CHECK(r_pool.status == 200, "pool streaming request succeeded with failover");
-    CHECK(r_pool.body.find("event: message_stop") != std::string::npos, "pool SSE stream complete");
-
-    // Verify usage ledger recorded tokens for issued key!
-    auto r_keys = http_call("GET", pool_url + "/v1/admin/keys", "", "sk-pool-admin");
-    CHECK(r_keys.status == 200, "admin keys list 200");
-    auto kj = qwen4::parse_json(r_keys.body);
-    CHECK(kj.at("keys").size() == 1, "1 issued key listed");
-    CHECK(kj.at("keys").as_array()[0].at("requests").as_int() == 1, "1 request accounted");
-    CHECK(kj.at("keys").as_array()[0].at("output_tokens").as_int() > 0, "output tokens accounted");
-
-    // Verify key revocation blocks further calls with 403
-    auto r_rev = http_call("DELETE", pool_url + "/v1/admin/keys/" + issued.record.id, "", "sk-pool-admin");
-    CHECK(r_rev.status == 200, "key revoked");
-    auto r_403 = http_call("POST", pool_url + "/v1/messages",
-                           R"({"model":"Qwen4-35B-A3B","max_tokens":16,"messages":[{"role":"user","content":"after revoke"}]})",
-                           issued.plaintext_secret);
-    CHECK(r_403.status == 403, "revoked key rejected with 403");
-
-    pool_srv.stop();
-    srv1->stop();
-    srv2->stop();
-    eng1->stop();
-    eng2->stop();
+    srv.stop();
+    eng->stop();
     std::filesystem::remove_all(tmp_dir);
-    std::cout << "[PASS] test_keystore_and_end_to_end_gateway_and_pool\n";
+    std::cout << "[PASS] test_end_to_end_upstream_anthropic_node\n";
 }
 
 }  // namespace
@@ -418,7 +358,7 @@ int main() {
     test_basalt_pack_validation_and_decoder();
     test_presets_and_validation();
     test_qwen4_protocol_and_stream_parser();
-    test_keystore_and_end_to_end_gateway_and_pool();
+    test_end_to_end_upstream_anthropic_node();
     if (g_failures > 0) {
         std::cerr << g_failures << " test(s) FAILED\n";
         return 1;

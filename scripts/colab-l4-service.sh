@@ -13,10 +13,7 @@ COLAB_BIN="${COLAB_BIN:-colab}"
 COLAB_DATA_DIR="${COLAB_DATA_DIR:-${REPO_ROOT}/data/colab}"
 COLAB_STATE_FILE="${COLAB_STATE_FILE:-${COLAB_DATA_DIR}/sessions.json}"
 COLAB_ENDPOINTS_DIR="${COLAB_DATA_DIR}/endpoints"
-POOL_STATE_FILE="${QWEN4_POOL_FILE:-${COLAB_DATA_DIR}/pool.json}"
-KEYS_FILE="${QWEN4_KEYS_FILE:-${COLAB_DATA_DIR}/keys.json}"
 NODE_KEY_FILE="${COLAB_NODE_KEY_FILE:-${COLAB_DATA_DIR}/node_api_key.txt}"
-GATEWAY_BIN="${QWEN4_GATEWAY_BIN:-${REPO_ROOT}/build/qwen4-gateway}"
 
 COLAB_SESSION="${COLAB_SESSION:-qwen4-l4-1}"
 COLAB_GPU="${COLAB_GPU:-L4}"
@@ -43,14 +40,6 @@ require_tool() {
     if ! command -v "$1" >/dev/null 2>&1; then
         echo "[colab-cpp] ERROR: required tool '$1' not found in PATH." >&2
         exit 1
-    fi
-}
-
-ensure_local_gateway() {
-    if [[ ! -x "${GATEWAY_BIN}" ]]; then
-        echo "[colab-cpp] Building local C++20 qwen4-gateway binary..."
-        cmake -S "${REPO_ROOT}" -B "${REPO_ROOT}/build" -DCMAKE_BUILD_TYPE=Release >/dev/null
-        cmake --build "${REPO_ROOT}/build" -j4 >/dev/null
     fi
 }
 
@@ -165,61 +154,6 @@ ensure_drive_mounted() {
     echo "[colab-cpp] WARNING: Google Drive mount skipped or requires interactive consent; continuing with local VM SSD." >&2
 }
 
-register_pool_backend() {
-    local session="$1"
-    local public_url="$2"
-    local api_key="$3"
-    local max_inflight="$4"
-    require_tool jq
-
-    local tmp
-    tmp="$(mktemp)"
-    if [[ -s "${POOL_STATE_FILE}" ]]; then
-        jq --arg id "${session}" --arg url "${public_url}" --arg key "${api_key}" --argjson cap "${max_inflight}" '
-            .version = 1
-            | .backends = ((.backends // []) | map(select(.id != $id)) + [{
-                id: $id,
-                base_url: $url,
-                api_key: $key,
-                max_inflight: $cap,
-                weight: 1
-            }])
-        ' "${POOL_STATE_FILE}" > "${tmp}"
-    else
-        jq -n --arg id "${session}" --arg url "${public_url}" --arg key "${api_key}" --argjson cap "${max_inflight}" '{
-            version: 1,
-            backends: [{
-                id: $id,
-                base_url: $url,
-                api_key: $key,
-                max_inflight: $cap,
-                weight: 1
-            }]
-        }' > "${tmp}"
-    fi
-    chmod 600 "${tmp}"
-    mv "${tmp}" "${POOL_STATE_FILE}"
-}
-
-hot_update_local_pool() {
-    local pool_url="$1"
-    local admin_key="$2"
-    local session="$3"
-    local public_url="$4"
-    local api_key="$5"
-    local max_inflight="$6"
-    if [[ -z "${pool_url}" ]]; then
-        return
-    fi
-    local payload
-    payload="$(jq -n --arg id "${session}" --arg url "${public_url}" --arg key "${api_key}" --argjson cap "${max_inflight}" \
-        '{id: $id, base_url: $url, api_key: $key, max_inflight: $cap, weight: 1}')"
-    curl -fsS -m 5 -X POST "${pool_url%/}/v1/admin/backends" \
-        -H "Content-Type: application/json" \
-        -H "x-api-key: ${admin_key}" \
-        -d "${payload}" >/dev/null 2>&1 || true
-}
-
 deploy_cpp_node() {
     local session="$1"
     local api_key="$2"
@@ -230,11 +164,14 @@ deploy_cpp_node() {
     local use_drive="$7"
     local drive_dir="$8"
     local build_engine="${9:-false}"
-    local pool_notify_url="${10:-}"
 
     require_tool jq
-    local cpp_tar_b64
-    cpp_tar_b64="$(COPYFILE_DISABLE=1 tar -czf - -C "${REPO_ROOT}" CMakeLists.txt cpp engine/include engine/src/program/tokenizer | base64 | tr -d '\r\n')"
+
+    local gw_tar
+    gw_tar="$(mktemp "${TMPDIR:-/tmp}/qwen4-gw.XXXXXX.tar.gz")"
+    COPYFILE_DISABLE=1 tar -czf "${gw_tar}" -C "${REPO_ROOT}" CMakeLists.txt cpp engine/include engine/src/program/tokenizer
+    colab_cmd upload -s "${session}" "${gw_tar}" /tmp/qwen4-gw.tar.gz
+    rm -f "${gw_tar}"
 
     if [[ "${build_engine}" == "true" ]]; then
         echo "[colab-cpp] Uploading full vendored C++/CUDA engine/ source to '${session}'..."
@@ -304,7 +241,7 @@ fi
 if [[ "\${BUILD_ENGINE}" == "true" && -f /tmp/qwen4-engine.tar.gz ]]; then
     echo "[vm:\${SESSION_NAME}] Compiling vendored C++/CUDA engine/ (sm_89, qwen4exp) from source..."
     rm -rf /tmp/qwen4-engine-src && mkdir -p /tmp/qwen4-engine-src
-    tar -xzf /tmp/qwen4-engine.tar.gz -C /tmp/qwen4-engine-src
+    tar -xzf /tmp/qwen4-engine.tar.gz -C /tmp/qwen4-engine-src 2>/dev/null || true
     if ! command -v ninja >/dev/null 2>&1 || ! command -v cmake >/dev/null 2>&1; then
         DEBIAN_FRONTEND=noninteractive apt-get update -qq
         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends cmake ninja-build >/dev/null
@@ -320,15 +257,12 @@ if [[ "\${BUILD_ENGINE}" == "true" && -f /tmp/qwen4-engine.tar.gz ]]; then
     rm -rf /tmp/qwen4-engine-src /tmp/qwen4-engine-build /tmp/qwen4-engine.tar.gz
 fi
 
-# 2. Build pure C++20 qwen4-gateway directly from repo cpp/ source (~4s)
-if [[ ! -x /opt/basalt/bin/qwen4-gateway || "\${BUILD_ENGINE}" == "true" ]]; then
-    echo "[vm:\${SESSION_NAME}] Compiling pure C++20 qwen4-gateway on VM..."
-    if ! dpkg -s libcurl4-openssl-dev >/dev/null 2>&1; then
-        DEBIAN_FRONTEND=noninteractive apt-get update -qq
-        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends libcurl4-openssl-dev g++ >/dev/null
-    fi
+# 2. Build pure C++20 qwen4-gateway (zero external dependencies beyond pthread)
+if [[ ! -x /opt/basalt/bin/qwen4-gateway || -f /tmp/qwen4-gw.tar.gz ]]; then
+    echo "[vm:\${SESSION_NAME}] Compiling pure C++20 qwen4-gateway..."
     rm -rf /tmp/qwen4-src && mkdir -p /tmp/qwen4-src
-    printf '%s' "${cpp_tar_b64}" | base64 -d | tar -xzf - -C /tmp/qwen4-src
+    tar -xzf /tmp/qwen4-gw.tar.gz -C /tmp/qwen4-src 2>/dev/null || true
+    rm -f /tmp/qwen4-gw.tar.gz
     g++ -O3 -std=c++20 -pthread -I/tmp/qwen4-src/cpp/include -I/tmp/qwen4-src/engine/include \
         /tmp/qwen4-src/cpp/src/json.cpp \
         /tmp/qwen4-src/cpp/src/sha256.cpp \
@@ -336,15 +270,14 @@ if [[ ! -x /opt/basalt/bin/qwen4-gateway || "\${BUILD_ENGINE}" == "true" ]]; the
         /tmp/qwen4-src/cpp/src/presets.cpp \
         /tmp/qwen4-src/cpp/src/qwen4_protocol.cpp \
         /tmp/qwen4-src/cpp/src/basalt_engine.cpp \
-        /tmp/qwen4-src/cpp/src/key_store.cpp \
-        /tmp/qwen4-src/cpp/src/pool_router.cpp \
         /tmp/qwen4-src/cpp/src/http_server.cpp \
         /tmp/qwen4-src/cpp/src/main.cpp \
         /tmp/qwen4-src/engine/src/program/tokenizer/bpe.cpp \
         /tmp/qwen4-src/engine/src/program/tokenizer/pretok_qwen35.cpp \
         /tmp/qwen4-src/engine/src/program/tokenizer/unicode_flags.cpp \
-        -lcurl -o /opt/basalt/bin/qwen4-gateway
-    strip --strip-unneeded /opt/basalt/bin/qwen4-gateway || true
+        -o /opt/basalt/bin/qwen4-gateway.new
+    strip --strip-unneeded /opt/basalt/bin/qwen4-gateway.new || true
+    mv -f /opt/basalt/bin/qwen4-gateway.new /opt/basalt/bin/qwen4-gateway
     rm -rf /tmp/qwen4-src
     echo "[vm:\${SESSION_NAME}] Built /opt/basalt/bin/qwen4-gateway cleanly."
 fi
@@ -389,15 +322,14 @@ if [[ ! -f "\${MODEL_PACK}" ]]; then
         DRIVE_STATUS="downloaded_from_url"
     else
         echo "[vm:\${SESSION_NAME}] ERROR: No .basalt pack found at \${MODEL_PACK} or \${DRIVE_PACK}." >&2
-        echo "Place Qwen4-35B-A3B-Q4_K_M.basalt into Google Drive (\${DRIVE_MODELS}) or set BASALT_PACK_URL." >&2
         exit 1
     fi
 fi
 
 /opt/basalt/bin/qwen4-gateway inspect-pack "\${MODEL_PACK}" >/dev/null
-echo "[vm:\${SESSION_NAME}] Verified BASALTMF v2 pack cleanly via C++20 inspector."
+echo "[vm:\${SESSION_NAME}] Verified BASALTMF v2 pack cleanly."
 
-# 5. Write API key file (0600) and start pure C++20 qwen4-gateway serve
+# 5. Write single upstream API key (0600) and start pure C++20 qwen4-gateway serve
 umask 077
 printf '%s\n' "\${API_KEY}" > "\${KEY_PATH}"
 chmod 600 "\${KEY_PATH}"
@@ -435,9 +367,7 @@ if [[ "\${REUSE_GW}" != "1" ]]; then
         --basalt-bin /opt/basalt/bin/basalt \
         --preset l4-24g \
         --parallel "\${PARALLEL}" \
-        --keys-file "\${DATA_DIR}/keys.json" \
         --api-key-file "\${KEY_PATH}" \
-        --admin-key "\${API_KEY}" \
         >"\${GW_LOG}" 2>&1 < /dev/null &
     echo "\$!" > "\${GW_PID_FILE}"
 
@@ -518,7 +448,7 @@ jq -n \
 echo ""
 EOF
 
-    echo "[colab-cpp] Deploying pure C++20 Anthropic gateway on Colab L4 '${session}'..."
+    echo "[colab-cpp] Deploying pure C++20 Anthropic upstream on Colab L4 '${session}'..."
     local deploy_out
     deploy_out="$(colab_run_bash "${session}" "${vm_script}" 2400 | tee /dev/stderr)"
     local ep_json
@@ -535,18 +465,14 @@ EOF
 
     local pub_url
     pub_url="$(jq -r '.anthropic_base_url' "${ep_file}")"
-    local cap=$(( parallel * 2 ))
-    if [[ "${cap}" -lt 2 ]]; then cap=2; fi
-    register_pool_backend "${session}" "${pub_url}" "${api_key}" "${cap}"
-    hot_update_local_pool "${pool_notify_url}" "${QWEN4_ADMIN_KEY:-${api_key}}" "${session}" "${pub_url}" "${api_key}" "${cap}"
 
     echo "======================================================================"
-    echo "  Colab L4 Pure C++20 Anthropic Node Ready: ${session}"
+    echo "  Colab L4 Upstream Anthropic Node Ready: ${session}"
     echo "======================================================================"
     echo "  Anthropic Base URL : ${pub_url}"
-    echo "  Node API Key       : ${api_key}"
+    echo "  Upstream API Key   : ${NODE_KEY_FILE}"
     echo "  Model              : Qwen4-35B-A3B (parallel=${parallel}, ctx=${BASALT_MAX_CONTEXT})"
-    echo "  Registered in Pool : ${POOL_STATE_FILE}"
+    echo "  Endpoint File      : ${ep_file}"
     echo "======================================================================"
 }
 
@@ -556,7 +482,6 @@ run_watchdog() {
     local retry_interval_s="$3"
     local parallel="$4"
     local kv_mode="$5"
-    local pool_url="$6"
     local key
     key="$(resolve_node_api_key "")"
     local ep_file="${COLAB_ENDPOINTS_DIR}/${session}.json"
@@ -588,9 +513,9 @@ run_watchdog() {
                 echo "[watchdog] $(date -u +%H:%M:%SZ) Attempt #${fails}: grabbing Colab ${COLAB_GPU} for '${session}'..."
                 if (COLAB_MAX_ASSIGN_ATTEMPTS=1 ensure_colab_session "${session}" >>"${debug_log}" 2>&1 && \
                     ensure_drive_mounted "${session}" "${COLAB_MOUNT_DRIVE}" && \
-                    deploy_cpp_node "${session}" "${key}" "${parallel}" "${kv_mode}" "${CF_TUNNEL_TOKEN}" "${CF_PUBLIC_URL}" "${COLAB_MOUNT_DRIVE}" "${COLAB_DRIVE_DIR}" "false" "${pool_url}"); then
+                    deploy_cpp_node "${session}" "${key}" "${parallel}" "${kv_mode}" "${CF_TUNNEL_TOKEN}" "${CF_PUBLIC_URL}" "${COLAB_MOUNT_DRIVE}" "${COLAB_DRIVE_DIR}" "false"); then
                     fails=0
-                    echo "[watchdog] $(date -u +%H:%M:%SZ) SUCCESS! '${session}' is LIVE and registered in pool."
+                    echo "[watchdog] $(date -u +%H:%M:%SZ) SUCCESS! '${session}' is LIVE."
                     sleep "${interval_s}"
                 else
                     local reason
@@ -610,27 +535,22 @@ usage() {
     cat <<EOF
 Usage: bash scripts/colab-l4-service.sh <command> [options]
 
-Pure C++20 Zero-Python Colab L4 + Cloudflare Tunnel + Persistent Watchdog + Pool Manager:
+Pure C++20 Zero-Python Colab L4 Upstream Anthropic Node + Cloudflare Tunnel:
   up [--session NAME] [--api-key KEY] [--parallel 1..8] [--kv MODE] [--build-engine] [--no-drive] [--tunnel-token TOK] [--public-url URL]
-      Provision a Google Colab L4, run pure C++20 qwen4-gateway + Basalt-Ada sm_89 + Cloudflare Tunnel,
-      and register it in ${POOL_STATE_FILE}. Pass --build-engine to compile vendored engine/ on VM from source.
+      Provision a Google Colab L4, run pure C++20 qwen4-gateway + Basalt-Ada sm_89 + Cloudflare Tunnel.
 
-  watchdog [--session NAME] [--interval 90] [--parallel 1..8] [--kv MODE] [--pool-url http://127.0.0.1:18080]
-      Persistent keepalive & auto-recovery daemon: polls /health + sends kernel heartbeats, and
-      automatically re-provisions Colab L4 + hot-updates the local pool router if Colab recycles the VM.
+  watchdog [--session NAME] [--retry-interval 12] [--interval 60] [--parallel 1..8] [--kv MODE]
+      Persistent keepalive & auto-recovery daemon: probes /health + sends kernel heartbeats, and
+      automatically re-provisions Colab L4 if recycled.
 
-  pool-up [--count N] [--parallel 1..8] [--kv MODE]
-      Provision N Colab L4 instances (qwen4-l4-1 .. qwen4-l4-N) and register all into ${POOL_STATE_FILE}.
+  status
+      Check live /v1/status for recorded Colab L4 endpoint(s).
 
-  pool-start [--host 127.0.0.1] [--port 18080] [--admin-key KEY]
-      Launch local C++20 multi-Colab Anthropic Pool Router & Key Issuer over all registered L4 backends.
-
-  key-create [--label NAME] [--max-tokens N]
-  key-list
-  key-revoke <KEY_ID>
-  status [--session NAME]
   logs [--session NAME]
-  down [--session NAME | --all]
+      Tail qwen4-gateway and cloudflared logs from the Colab L4 VM.
+
+  down [--session NAME]
+      Terminate the Colab L4 VM and remove its endpoint record.
 EOF
 }
 
@@ -648,7 +568,6 @@ case "${cmd}" in
         cf_tok="${CF_TUNNEL_TOKEN}"
         cf_url="${CF_PUBLIC_URL}"
         build_eng="false"
-        pool_url="http://127.0.0.1:${BASALT_PORT}"
         while [[ $# -gt 0 ]]; do
             case "$1" in
                 --session) sess="$2"; shift 2 ;;
@@ -660,7 +579,6 @@ case "${cmd}" in
                 --build-engine) build_eng="true"; shift ;;
                 --tunnel-token) cf_tok="$2"; shift 2 ;;
                 --public-url) cf_url="$2"; shift 2 ;;
-                --pool-url) pool_url="$2"; shift 2 ;;
                 -h|--help) usage; exit 0 ;;
                 *) echo "Unknown option: $1" >&2; exit 1 ;;
             esac
@@ -668,7 +586,7 @@ case "${cmd}" in
         key="$(resolve_node_api_key "${cli_key}")"
         ensure_colab_session "${sess}"
         ensure_drive_mounted "${sess}" "${use_drv}"
-        deploy_cpp_node "${sess}" "${key}" "${par}" "${kv}" "${cf_tok}" "${cf_url}" "${use_drv}" "${drv_dir}" "${build_eng}" "${pool_url}"
+        deploy_cpp_node "${sess}" "${key}" "${par}" "${kv}" "${cf_tok}" "${cf_url}" "${use_drv}" "${drv_dir}" "${build_eng}"
         ;;
 
     watchdog)
@@ -677,7 +595,6 @@ case "${cmd}" in
         retry_interval=12
         par="${BASALT_PARALLEL}"
         kv="${BASALT_KV}"
-        pool_url="http://127.0.0.1:${BASALT_PORT}"
         while [[ $# -gt 0 ]]; do
             case "$1" in
                 --session) sess="$2"; shift 2 ;;
@@ -685,71 +602,11 @@ case "${cmd}" in
                 --retry-interval) retry_interval="$2"; shift 2 ;;
                 --parallel) par="$2"; shift 2 ;;
                 --kv) kv="$2"; shift 2 ;;
-                --pool-url) pool_url="$2"; shift 2 ;;
                 -h|--help) usage; exit 0 ;;
                 *) echo "Unknown option: $1" >&2; exit 1 ;;
             esac
         done
-        run_watchdog "${sess}" "${interval}" "${retry_interval}" "${par}" "${kv}" "${pool_url}"
-        ;;
-
-    pool-up)
-        count=2
-        par="${BASALT_PARALLEL}"
-        kv="${BASALT_KV}"
-        while [[ $# -gt 0 ]]; do
-            case "$1" in
-                --count) count="$2"; shift 2 ;;
-                --parallel) par="$2"; shift 2 ;;
-                --kv) kv="$2"; shift 2 ;;
-                *) echo "Unknown option: $1" >&2; exit 1 ;;
-            esac
-        done
-        key="$(resolve_node_api_key "")"
-        for idx in $(seq 1 "${count}"); do
-            sess="qwen4-l4-${idx}"
-            ensure_colab_session "${sess}"
-            ensure_drive_mounted "${sess}" "${COLAB_MOUNT_DRIVE}"
-            deploy_cpp_node "${sess}" "${key}" "${par}" "${kv}" "" "" "${COLAB_MOUNT_DRIVE}" "${COLAB_DRIVE_DIR}" "false" "http://127.0.0.1:${BASALT_PORT}"
-        done
-        echo "[colab-cpp] All ${count} Colab L4 nodes ready in ${POOL_STATE_FILE}."
-        ;;
-
-    pool-start)
-        ensure_local_gateway
-        host="127.0.0.1"
-        port="${BASALT_PORT}"
-        admin_key="${QWEN4_ADMIN_KEY:-$(resolve_node_api_key "")}"
-        while [[ $# -gt 0 ]]; do
-            case "$1" in
-                --host) host="$2"; shift 2 ;;
-                --port) port="$2"; shift 2 ;;
-                --admin-key) admin_key="$2"; shift 2 ;;
-                *) echo "Unknown option: $1" >&2; exit 1 ;;
-            esac
-        done
-        exec "${GATEWAY_BIN}" pool \
-            --host "${host}" \
-            --port "${port}" \
-            --pool-file "${POOL_STATE_FILE}" \
-            --keys-file "${KEYS_FILE}" \
-            --admin-key "${admin_key}"
-        ;;
-
-    key-create)
-        ensure_local_gateway
-        exec "${GATEWAY_BIN}" key create --keys-file "${KEYS_FILE}" "$@"
-        ;;
-
-    key-list)
-        ensure_local_gateway
-        exec "${GATEWAY_BIN}" key list --keys-file "${KEYS_FILE}"
-        ;;
-
-    key-revoke)
-        ensure_local_gateway
-        kid="${1:?Usage: key-revoke <KEY_ID>}"
-        exec "${GATEWAY_BIN}" key revoke --keys-file "${KEYS_FILE}" --id "${kid}"
+        run_watchdog "${sess}" "${interval}" "${retry_interval}" "${par}" "${kv}"
         ;;
 
     status)
@@ -784,27 +641,11 @@ EOF
         ;;
 
     down|stop)
-        if [[ "${1:-}" == "--all" ]]; then
-            shopt -s nullglob
-            for f in "${COLAB_ENDPOINTS_DIR}"/*.json; do
-                s="$(jq -r '.session' "${f}")"
-                echo "[colab-cpp] Stopping ${s}..."
-                colab_cmd stop -s "${s}" >/dev/null 2>&1 || true
-                rm -f "${f}"
-            done
-            rm -f "${POOL_STATE_FILE}"
-        else
-            sess="${COLAB_SESSION}"
-            if [[ "${1:-}" == "--session" ]]; then sess="$2"; fi
-            echo "[colab-cpp] Stopping ${sess}..."
-            colab_cmd stop -s "${sess}" >/dev/null 2>&1 || true
-            rm -f "${COLAB_ENDPOINTS_DIR}/${sess}.json"
-            if [[ -s "${POOL_STATE_FILE}" ]]; then
-                tmp="$(mktemp)"
-                jq --arg id "${sess}" '.backends = ((.backends // []) | map(select(.id != $id)))' "${POOL_STATE_FILE}" > "${tmp}"
-                mv "${tmp}" "${POOL_STATE_FILE}"
-            fi
-        fi
+        sess="${COLAB_SESSION}"
+        if [[ "${1:-}" == "--session" ]]; then sess="$2"; fi
+        echo "[colab-cpp] Stopping ${sess}..."
+        colab_cmd stop -s "${sess}" >/dev/null 2>&1 || true
+        rm -f "${COLAB_ENDPOINTS_DIR}/${sess}.json"
         ;;
 
     -h|--help|help)

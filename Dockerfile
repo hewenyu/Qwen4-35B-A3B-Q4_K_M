@@ -1,13 +1,7 @@
 # syntax=docker/dockerfile:1
 #
 # Zero-Python single-layer NVIDIA Ada Lovelace (sm_89: NVIDIA L4 / RTX 4090 / RTX 4080 / L40S)
-# container image for Qwen4-35B-A3B (Q4_K_M + mmproj-BF16 + DFlash2) on Basalt-Ada + C++20 Anthropic Gateway.
-#
-# Design:
-#   1. Starts from pure ubuntu:24.04 (~29 MiB) with minimal CUDA 13.5 packages.
-#   2. Compiles C++/CUDA Basalt-Ada (sm_89, qwen4exp) AND our standalone C++20 `qwen4-gateway`
-#      (Anthropic /v1/messages SSE/thinking/tool_use + Key Issuer + Multi-Colab Pool Router).
-#   3. Zero Python runtime in `rootfs` / `runtime` / `all-in-one` targets (`RootFS.Layers == 1`).
+# container image for Qwen4-35B-A3B (Q4_K_M + mmproj-BF16 + DFlash2) on Basalt-Ada + C++20 Anthropic Upstream.
 
 ARG UBUNTU_TAG=24.04
 ARG CUDA_APT_VERSION=13-5
@@ -35,7 +29,6 @@ RUN apt-get update \
         ca-certificates \
         cmake \
         curl \
-        libcurl4-openssl-dev \
         ninja-build \
     && curl -fsSL "${CUDA_REPO_URL}/cuda-keyring_1.1-1_all.deb" -o /tmp/cuda-keyring.deb \
     && dpkg -i /tmp/cuda-keyring.deb \
@@ -94,7 +87,6 @@ RUN apt-get update \
         libavcodec60 \
         libavformat60 \
         libavutil58 \
-        libcurl4t64 \
         libgomp1 \
         libswscale7 \
     && ln -sfn "/usr/local/cuda-${CUDA_DOT_VERSION}" /usr/local/cuda \

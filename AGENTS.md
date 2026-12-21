@@ -1,16 +1,16 @@
 # AGENTS.md
 
-`Qwen4-35B-A3B-Q4_K_M` ships a **zero-Python, pure C++20** Anthropic Messages API gateway (`qwen4-gateway`), multi-Colab L4 pool router, API key issuer, and single-layer NVIDIA Ada Lovelace (`sm_89`) Docker deployment for `Qwen4-35B-A3B` on `Basalt-Ada`. Read [docs/architecture.md](docs/architecture.md) before changing `cpp/`, `Dockerfile`, or `scripts/`; follow [docs/AGENTS.md](docs/AGENTS.md) when writing documentation.
+`Qwen4-35B-A3B-Q4_K_M` ships a **zero-Python, pure C++20** upstream Anthropic Messages API server (`qwen4-gateway`, single API key, zero external libraries beyond `pthread`), complete vendored C++/CUDA `Basalt-Ada` engine source (`engine/`), Colab L4 + Cloudflare Tunnel watchdog, and single-layer NVIDIA Ada Lovelace (`sm_89`) Docker image. Read [docs/architecture.md](docs/architecture.md) before changing `cpp/`, `engine/`, `Dockerfile`, or `scripts/`; follow [docs/AGENTS.md](docs/AGENTS.md) when writing documentation.
 
 ## Repository layout
 
 ```text
-cpp/include/qwen4/ C++20 headers (JSON, SHA-256, BASALTMF v2 & BPE decoder, presets, Qwen4 protocol, Basalt IPC, KeyStore, PoolRouter, HTTP server)
+cpp/include/qwen4/ C++20 headers (JSON, SHA-256, BASALTMF v2 & BPE decoder, presets, Qwen4 protocol, Basalt IPC, HTTP server)
 cpp/src/           C++20 implementation and `qwen4-gateway` CLI entrypoint
 cpp/tests/         C++20 unit/integration tests and mock `basalt --serve` worker binary
 engine/            vendored complete C++/CUDA `Basalt-Ada` inference engine source (zero Python; compiles `sm_89` `qwen4exp`)
 profiles/          calibrated hot-expert placement profile (qwen4exp-40x256.prof)
-scripts/           container entrypoint, Colab L4 pool automation, single-layer verifier, governance gates
+scripts/           container entrypoint, Colab L4 tunnel + watchdog script, single-layer verifier, governance gates
 docs/              current-state architecture, configuration, benchmark results, and deployment cookbooks
 .agents/notes/     decision records: why, and what was rejected (.agents/notes/README.md)
 ```
@@ -30,8 +30,9 @@ node scripts/governance/verify-md-links.mjs
 ## Before designing a change
 
 - **Search decision memory first.** `rg -l -i "<module or concept>" .agents/notes/{implemented,rejected,proposed} | xargs head -n 3`, then read matching notes. Never re-propose a rejected option without new evidence that beats its recorded reason ([format](.agents/notes/README.md)).
-- **Zero-Python runtime invariant.** Do not reintroduce Python files, virtualenvs, or `serve/` into `cpp/`, `Dockerfile`, or `scripts/verify-single-layer.sh` ([rationale](.agents/notes/implemented/architecture/2026-12-20-cpp20-zero-python-anthropic-gateway-and-colab-pool.md)).
-- **Test real wire protocols.** Test `BASALTMF` v2 binary headers, Qwen4 `<think>`/`<tool_call>` parsing, Anthropic SSE streaming, `KeyStore` auth/accounting, and `PoolRouter` failover against real C++ mock stdio workers and loopback TCP sockets.
+- **Zero-Python runtime invariant.** Do not reintroduce Python files, virtualenvs, or `serve/` into `cpp/`, `engine/`, `Dockerfile`, or `scripts/verify-single-layer.sh` ([rationale](.agents/notes/implemented/architecture/2026-12-20-cpp20-zero-python-anthropic-gateway-and-colab-pool.md)).
+- **Single-upstream focus.** Multi-backend routing, user billing, and multi-key management belong in the caller's upper-layer gateway; keep `qwen4-gateway` a lean, zero-dependency single-key Anthropic upstream node.
+- **Test real wire protocols.** Test `BASALTMF` v2 binary headers, Qwen4 `<think>`/`<tool_call>` parsing, Anthropic SSE streaming, and static API key auth against real C++ mock stdio workers and loopback TCP sockets.
 
 ## Conventions
 

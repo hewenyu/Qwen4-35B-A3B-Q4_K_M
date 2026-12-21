@@ -30,8 +30,6 @@ services:
       BASALT_VISION: ${BASALT_VISION:-}
       BASALT_REASONING_EFFORT: ${BASALT_REASONING_EFFORT:-}
       BASALT_API_KEY: ${BASALT_API_KEY:-}
-      QWEN4_KEYS_FILE: ${QWEN4_KEYS_FILE:-/data/keys.json}
-      QWEN4_ADMIN_KEY: ${QWEN4_ADMIN_KEY:-}
     volumes:
       - ${MODELS_DIR:-./models}:/models
       - ${DATA_DIR:-./data}:/data

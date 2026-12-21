@@ -6,7 +6,6 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(Threads REQUIRED)
-find_package(CURL REQUIRED)
 
 add_library(qwen4_core STATIC
     cpp/src/json.cpp
@@ -15,8 +14,6 @@ add_library(qwen4_core STATIC
     cpp/src/presets.cpp
     cpp/src/qwen4_protocol.cpp
     cpp/src/basalt_engine.cpp
-    cpp/src/key_store.cpp
-    cpp/src/pool_router.cpp
     cpp/src/http_server.cpp
     engine/src/program/tokenizer/bpe.cpp
     engine/src/program/tokenizer/pretok_qwen35.cpp
@@ -28,10 +25,7 @@ target_include_directories(qwen4_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/engine/include
 )
 
-target_link_libraries(qwen4_core PUBLIC
-    Threads::Threads
-    CURL::libcurl
-)
+target_link_libraries(qwen4_core PUBLIC Threads::Threads)
 
 target_compile_options(qwen4_core PRIVATE
     -Wall -Wextra -Wpedantic

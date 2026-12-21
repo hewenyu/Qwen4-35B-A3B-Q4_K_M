@@ -73,17 +73,11 @@ bool send_sse_event(int fd, std::string_view event_name, const Json& data) {
 const char* status_text(int code) {
     switch (code) {
         case 200: return "OK";
-        case 201: return "Created";
         case 204: return "No Content";
         case 400: return "Bad Request";
         case 401: return "Unauthorized";
-        case 403: return "Forbidden";
         case 404: return "Not Found";
-        case 405: return "Method Not Allowed";
-        case 429: return "Too Many Requests";
         case 500: return "Internal Server Error";
-        case 502: return "Bad Gateway";
-        case 503: return "Service Unavailable";
         default: return "OK";
     }
 }
@@ -96,23 +90,11 @@ void send_json(int fd, int status, const Json& body) {
         << "Content-Length: " << serialized.size() << "\r\n"
         << "Access-Control-Allow-Origin: *\r\n"
         << "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta\r\n"
-        << "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
+        << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
         << "Connection: close\r\n\r\n"
         << serialized;
     std::string wire = oss.str();
     send_all(fd, wire.data(), wire.size());
-}
-
-void send_raw(int fd, int status, std::string_view content_type, std::string_view body) {
-    std::ostringstream oss;
-    oss << "HTTP/1.1 " << status << " " << status_text(status) << "\r\n"
-        << "Content-Type: " << content_type << "\r\n"
-        << "Content-Length: " << body.size() << "\r\n"
-        << "Access-Control-Allow-Origin: *\r\n"
-        << "Connection: close\r\n\r\n";
-    std::string hdr = oss.str();
-    send_all(fd, hdr.data(), hdr.size());
-    if (!body.empty()) send_all(fd, body.data(), body.size());
 }
 
 void send_anthropic_error(int fd, int status, std::string_view err_type, std::string_view message) {
@@ -125,17 +107,16 @@ void send_anthropic_error(int fd, int status, std::string_view err_type, std::st
     send_json(fd, status, err);
 }
 
-bool send_sse_headers(int fd, int status = 200, std::string_view content_type = "text/event-stream") {
-    std::ostringstream oss;
-    oss << "HTTP/1.1 " << status << " " << status_text(status) << "\r\n"
-        << "Content-Type: " << content_type << "\r\n"
-        << "Cache-Control: no-cache\r\n"
-        << "X-Accel-Buffering: no\r\n"
-        << "Access-Control-Allow-Origin: *\r\n"
-        << "Transfer-Encoding: chunked\r\n"
-        << "Connection: close\r\n\r\n";
-    std::string hdr = oss.str();
-    return send_all(fd, hdr.data(), hdr.size());
+bool send_sse_headers(int fd) {
+    static constexpr const char kHdr[] =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/event-stream\r\n"
+        "Cache-Control: no-cache\r\n"
+        "X-Accel-Buffering: no\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "Connection: close\r\n\r\n";
+    return send_all(fd, kHdr, sizeof(kHdr) - 1);
 }
 
 std::string decode_chunked_body(std::string_view raw) {
@@ -164,14 +145,12 @@ std::string HttpRequest::header(std::string_view key) const {
     return it == headers.end() ? std::string{} : it->second;
 }
 
-HttpServer::HttpServer(GatewayServerConfig config,
-                       std::shared_ptr<KeyStore> keys,
-                       std::shared_ptr<BasaltEngine> engine,
-                       std::shared_ptr<PoolRouter> pool)
-    : config_(std::move(config)),
-      keys_(std::move(keys)),
-      engine_(std::move(engine)),
-      pool_(std::move(pool)) {}
+HttpServer::HttpServer(GatewayServerConfig config, std::shared_ptr<BasaltEngine> engine)
+    : config_(std::move(config)), engine_(std::move(engine)) {
+    if (!config_.api_key.empty()) {
+        expected_key_hash_ = sha256_hex(config_.api_key);
+    }
+}
 
 HttpServer::~HttpServer() {
     stop();
@@ -342,19 +321,17 @@ bool HttpServer::read_http_request(int fd, HttpRequest& req, std::string* error)
     return true;
 }
 
-std::string HttpServer::extract_api_key(const HttpRequest& req) const {
-    if (std::string x = req.header("x-api-key"); !x.empty()) return x;
-    std::string auth = req.header("authorization");
-    if (auth.size() > 7 && to_lower(auth.substr(0, 7)) == "bearer ") {
-        return trim(auth.substr(7));
+bool HttpServer::check_auth(const HttpRequest& req) const {
+    if (expected_key_hash_.empty()) return true;
+    std::string provided = req.header("x-api-key");
+    if (provided.empty()) {
+        std::string auth = req.header("authorization");
+        if (auth.size() > 7 && to_lower(auth.substr(0, 7)) == "bearer ") {
+            provided = trim(auth.substr(7));
+        }
     }
-    return {};
-}
-
-bool HttpServer::check_admin_auth(const HttpRequest& req) const {
-    if (config_.admin_key.empty()) return true;
-    std::string provided = extract_api_key(req);
-    return !provided.empty() && constant_time_eq(provided, config_.admin_key);
+    if (provided.empty()) return false;
+    return constant_time_eq(sha256_hex(provided), expected_key_hash_);
 }
 
 void HttpServer::handle_client(int fd) {
@@ -366,13 +343,13 @@ void HttpServer::handle_client(int fd) {
     }
 
     if (req.method == "OPTIONS") {
-        std::string resp =
+        static constexpr const char kCors[] =
             "HTTP/1.1 204 No Content\r\n"
             "Access-Control-Allow-Origin: *\r\n"
             "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta\r\n"
-            "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
+            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
             "Connection: close\r\n\r\n";
-        send_all(fd, resp.data(), resp.size());
+        send_all(fd, kCors, sizeof(kCors) - 1);
         ::close(fd);
         return;
     }
@@ -387,10 +364,6 @@ void HttpServer::handle_client(int fd) {
         handle_messages(fd, req);
     } else if (req.path == "/v1/messages/count_tokens" && req.method == "POST") {
         handle_count_tokens(fd, req);
-    } else if (req.path.rfind("/v1/admin/keys", 0) == 0) {
-        handle_admin_keys(fd, req);
-    } else if (req.path.rfind("/v1/admin/backends", 0) == 0) {
-        handle_admin_backends(fd, req);
     } else {
         send_anthropic_error(fd, 404, "not_found_error", "Unknown endpoint: " + req.path);
     }
@@ -398,70 +371,47 @@ void HttpServer::handle_client(int fd) {
 }
 
 void HttpServer::handle_health(int fd) {
+    auto st = engine_->stats();
     Json res = Json::object();
-    if (engine_) {
-        auto st = engine_->stats();
-        res["status"] = st.ready ? "ok" : "loading";
-        res["loaded"] = st.ready;
-        res["mode"] = "engine";
-        res["model"] = engine_->model_alias();
-        res["parallel_slots"] = st.parallel_slots;
-    } else if (pool_) {
-        auto nodes = pool_->list_backends();
-        int healthy = 0;
-        for (const auto& n : nodes) if (n.healthy) ++healthy;
-        res["status"] = healthy > 0 ? "ok" : "degraded";
-        res["loaded"] = healthy > 0;
-        res["mode"] = "pool";
-        res["healthy_backends"] = healthy;
-        res["total_backends"] = static_cast<int64_t>(nodes.size());
-    }
+    res["status"] = st.ready ? "ok" : "loading";
+    res["loaded"] = st.ready;
+    res["model"] = engine_->model_alias();
+    res["parallel_slots"] = st.parallel_slots;
     res["runtime"] = "cpp20-zero-python";
     res["uptime_s"] = now_unix() - started_at_;
     send_json(fd, 200, res);
 }
 
 void HttpServer::handle_status(int fd, const HttpRequest& req) {
-    if (keys_ && keys_->auth_required()) {
-        auto auth = keys_->authenticate(extract_api_key(req));
-        if (!auth.ok && !check_admin_auth(req)) {
-            send_anthropic_error(fd, auth.http_status, "authentication_error", auth.error);
-            return;
-        }
+    if (!check_auth(req)) {
+        send_anthropic_error(fd, 401, "authentication_error", "Invalid or missing API key");
+        return;
     }
+    auto st = engine_->stats();
     Json res = Json::object();
     res["status"] = "ok";
     res["runtime"] = "cpp20-zero-python";
     res["uptime_s"] = now_unix() - started_at_;
-    if (engine_) {
-        auto st = engine_->stats();
-        res["loaded"] = st.ready;
-        res["model"] = engine_->model_alias();
-        res["preset"] = engine_->preset().name;
-        res["max_context"] = st.max_context;
-        res["parallel_slots"] = st.parallel_slots;
-        res["inflight_requests"] = st.inflight_requests;
-        res["total_requests"] = st.total_requests;
-        res["total_prompt_tokens"] = st.total_prompt_tokens;
-        res["total_reused_tokens"] = st.total_reused_tokens;
-        res["total_output_tokens"] = st.total_output_tokens;
-        res["last_prefill_tps"] = st.last_prefill_tps;
-        res["last_decode_tps"] = st.last_decode_tps;
-        res["engine_commit"] = st.engine_commit;
-    }
-    if (pool_) {
-        res["backends"] = pool_->status_json();
-    }
+    res["loaded"] = st.ready;
+    res["model"] = engine_->model_alias();
+    res["preset"] = engine_->preset().name;
+    res["max_context"] = st.max_context;
+    res["parallel_slots"] = st.parallel_slots;
+    res["inflight_requests"] = st.inflight_requests;
+    res["total_requests"] = st.total_requests;
+    res["total_prompt_tokens"] = st.total_prompt_tokens;
+    res["total_reused_tokens"] = st.total_reused_tokens;
+    res["total_output_tokens"] = st.total_output_tokens;
+    res["last_prefill_tps"] = st.last_prefill_tps;
+    res["last_decode_tps"] = st.last_decode_tps;
+    res["engine_commit"] = st.engine_commit;
     send_json(fd, 200, res);
 }
 
 void HttpServer::handle_models(int fd, const HttpRequest& req) {
-    if (keys_ && keys_->auth_required()) {
-        auto auth = keys_->authenticate(extract_api_key(req));
-        if (!auth.ok) {
-            send_anthropic_error(fd, auth.http_status, "authentication_error", auth.error);
-            return;
-        }
+    if (!check_auth(req)) {
+        send_anthropic_error(fd, 401, "authentication_error", "Invalid or missing API key");
+        return;
     }
     Json model = Json::object();
     model["id"] = config_.model_alias;
@@ -479,37 +429,20 @@ void HttpServer::handle_models(int fd, const HttpRequest& req) {
 }
 
 void HttpServer::handle_count_tokens(int fd, const HttpRequest& req) {
-    AuthResult auth{true, 200, {}, "open", "open"};
-    if (keys_ && keys_->auth_required()) {
-        auth = keys_->authenticate(extract_api_key(req));
-        if (!auth.ok) {
-            send_anthropic_error(fd, auth.http_status, "authentication_error", auth.error);
-            return;
-        }
+    if (!check_auth(req)) {
+        send_anthropic_error(fd, 401, "authentication_error", "Invalid or missing API key");
+        return;
     }
-
     Json body;
     std::string perr;
     if (!try_parse_json(req.body, body, &perr)) {
         send_anthropic_error(fd, 400, "invalid_request_error", "Invalid JSON: " + perr);
         return;
     }
-
-    if (pool_ && !engine_) {
-        auto pr = pool_->forward("POST", "/v1/messages/count_tokens", req.body, {}, nullptr, nullptr);
-        if (!pr.error.empty()) {
-            send_anthropic_error(fd, pr.http_status, "api_error", pr.error);
-            return;
-        }
-        send_raw(fd, pr.http_status, pr.content_type, pr.body);
-        return;
-    }
-
     try {
         RenderedPrompt rendered = render_anthropic_to_qwen4(body, config_.default_reasoning_effort);
-        int64_t count = engine_->count_tokens(rendered.text);
         Json resp = Json::object();
-        resp["input_tokens"] = count;
+        resp["input_tokens"] = engine_->count_tokens(rendered.text);
         send_json(fd, 200, resp);
     } catch (const std::exception& exc) {
         send_anthropic_error(fd, 400, "invalid_request_error", exc.what());
@@ -517,16 +450,10 @@ void HttpServer::handle_count_tokens(int fd, const HttpRequest& req) {
 }
 
 void HttpServer::handle_messages(int fd, const HttpRequest& req) {
-    AuthResult auth{true, 200, {}, "open", "open"};
-    if (keys_ && keys_->auth_required()) {
-        auth = keys_->authenticate(extract_api_key(req));
-        if (!auth.ok) {
-            const char* etype = auth.http_status == 429 ? "rate_limit_error" : "authentication_error";
-            send_anthropic_error(fd, auth.http_status, etype, auth.error);
-            return;
-        }
+    if (!check_auth(req)) {
+        send_anthropic_error(fd, 401, "authentication_error", "Invalid or missing API key");
+        return;
     }
-
     Json body;
     std::string perr;
     if (!try_parse_json(req.body, body, &perr) || !body.is_object()) {
@@ -535,51 +462,6 @@ void HttpServer::handle_messages(int fd, const HttpRequest& req) {
     }
     const bool stream = body.at("stream").as_bool(false);
 
-    // Pool router mode: authenticate & account locally, forward to best Colab L4 tunnel backend
-    if (pool_ && !engine_) {
-        std::string affinity;
-        try {
-            RenderedPrompt tmp = render_anthropic_to_qwen4(body, config_.default_reasoning_effort);
-            affinity = tmp.session_affinity_key;
-        } catch (const std::exception& exc) {
-            send_anthropic_error(fd, 400, "invalid_request_error", exc.what());
-            return;
-        }
-
-        if (stream) {
-            bool hdr_written = false;
-            auto on_hdr = [&](int status, const std::string& ctype) {
-                hdr_written = send_sse_headers(fd, status, ctype);
-            };
-            auto on_bytes = [&](const char* data, size_t len) -> bool {
-                return send_chunk(fd, std::string_view(data, len));
-            };
-            ProxyResult pr = pool_->forward("POST", "/v1/messages", req.body, affinity, on_bytes, on_hdr);
-            if (hdr_written) {
-                send_all(fd, "0\r\n\r\n", 5);
-            } else {
-                send_anthropic_error(fd, pr.http_status, "api_error",
-                                     pr.error.empty() ? "Upstream streaming failed" : pr.error);
-            }
-            if (keys_ && !auth.key_id.empty()) {
-                keys_->record_usage(auth.key_id, UsageDelta{pr.input_tokens, pr.cache_read_tokens, pr.output_tokens});
-            }
-            return;
-        }
-
-        ProxyResult pr = pool_->forward("POST", "/v1/messages", req.body, affinity, nullptr, nullptr);
-        if (!pr.error.empty()) {
-            send_anthropic_error(fd, pr.http_status, "api_error", pr.error);
-            return;
-        }
-        send_raw(fd, pr.http_status, pr.content_type, pr.body);
-        if (keys_ && !auth.key_id.empty()) {
-            keys_->record_usage(auth.key_id, UsageDelta{pr.input_tokens, pr.cache_read_tokens, pr.output_tokens});
-        }
-        return;
-    }
-
-    // Direct C++ Basalt engine mode
     RenderedPrompt rendered;
     try {
         rendered = render_anthropic_to_qwen4(body, config_.default_reasoning_effort);
@@ -608,7 +490,7 @@ void HttpServer::handle_messages(int fd, const HttpRequest& req) {
         bool started = false;
         bool write_ok = true;
         int block_index = -1;
-        std::string open_kind;  // "", "thinking", "text"
+        std::string open_kind;
 
         auto emit_start = [&](int64_t prompt_toks) {
             if (started) return;
@@ -800,17 +682,12 @@ void HttpServer::handle_messages(int fd, const HttpRequest& req) {
                 Json ms = Json::object();
                 ms["type"] = "message_stop";
                 send_sse_event(fd, "message_stop", ms);
-
-                if (keys_ && !auth.key_id.empty()) {
-                    keys_->record_usage(auth.key_id, UsageDelta{fresh_in, reused, gres.output_tokens});
-                }
             }
             send_all(fd, "0\r\n\r\n", 5);
         }
         return;
     }
 
-    // Non-streaming Anthropic JSON response
     std::vector<StreamEvent> all_events;
     if (!rendered.forced_prefix.empty()) {
         parser.feed(rendered.forced_prefix, all_events);
@@ -903,117 +780,7 @@ void HttpServer::handle_messages(int fd, const HttpRequest& req) {
                                 : Json(nullptr);
     resp["usage"] = std::move(usage);
     resp["timings"] = std::move(timings);
-
-    if (keys_ && !auth.key_id.empty()) {
-        keys_->record_usage(auth.key_id, UsageDelta{fresh_in, reused, gres.output_tokens});
-    }
     send_json(fd, 200, resp);
-}
-
-void HttpServer::handle_admin_keys(int fd, const HttpRequest& req) {
-    if (!check_admin_auth(req)) {
-        send_anthropic_error(fd, 401, "authentication_error", "Invalid admin key");
-        return;
-    }
-    if (!keys_) {
-        send_anthropic_error(fd, 500, "api_error", "KeyStore not configured");
-        return;
-    }
-    if (req.method == "GET" && req.path == "/v1/admin/keys") {
-        Json resp = Json::object();
-        resp["keys"] = keys_->to_public_json();
-        send_json(fd, 200, resp);
-        return;
-    }
-    if (req.method == "POST" && req.path == "/v1/admin/keys") {
-        Json body = Json::object();
-        if (!req.body.empty()) {
-            std::string perr;
-            if (!try_parse_json(req.body, body, &perr)) {
-                send_anthropic_error(fd, 400, "invalid_request_error", "Invalid JSON: " + perr);
-                return;
-            }
-        }
-        std::string label = body.at("label").as_string_or("issued");
-        int64_t max_toks = body.at("max_total_tokens").as_int(0);
-        std::string serr;
-        auto issued = keys_->issue_key(label, max_toks, &serr);
-        Json resp = Json::object();
-        resp["id"] = issued.record.id;
-        resp["label"] = issued.record.label;
-        resp["api_key"] = issued.plaintext_secret;
-        resp["max_total_tokens"] = issued.record.max_total_tokens;
-        resp["created_at"] = issued.record.created_at;
-        send_json(fd, 201, resp);
-        return;
-    }
-    if (req.method == "DELETE" && req.path.size() > std::string("/v1/admin/keys/").size()) {
-        std::string kid = req.path.substr(std::string("/v1/admin/keys/").size());
-        std::string serr;
-        if (!keys_->revoke_key(kid, &serr)) {
-            send_anthropic_error(fd, 404, "not_found_error", serr);
-            return;
-        }
-        Json resp = Json::object();
-        resp["revoked"] = true;
-        resp["id"] = kid;
-        send_json(fd, 200, resp);
-        return;
-    }
-    send_anthropic_error(fd, 405, "invalid_request_error", "Unsupported method on /v1/admin/keys");
-}
-
-void HttpServer::handle_admin_backends(int fd, const HttpRequest& req) {
-    if (!check_admin_auth(req)) {
-        send_anthropic_error(fd, 401, "authentication_error", "Invalid admin key");
-        return;
-    }
-    if (!pool_) {
-        send_anthropic_error(fd, 400, "invalid_request_error", "Server is not running in pool mode");
-        return;
-    }
-    if (req.method == "GET" && req.path == "/v1/admin/backends") {
-        Json resp = Json::object();
-        resp["backends"] = pool_->status_json();
-        send_json(fd, 200, resp);
-        return;
-    }
-    if (req.method == "POST" && req.path == "/v1/admin/backends") {
-        Json body;
-        std::string perr;
-        if (!try_parse_json(req.body, body, &perr) || !body.is_object()) {
-            send_anthropic_error(fd, 400, "invalid_request_error", "Invalid JSON: " + perr);
-            return;
-        }
-        BackendConfig cfg;
-        cfg.id = body.at("id").as_string();
-        cfg.base_url = body.at("base_url").as_string();
-        cfg.api_key = body.at("api_key").as_string();
-        cfg.max_inflight = static_cast<int>(body.at("max_inflight").as_int(4));
-        cfg.weight = static_cast<int>(body.at("weight").as_int(1));
-        if (cfg.id.empty() || cfg.base_url.empty()) {
-            send_anthropic_error(fd, 400, "invalid_request_error", "id and base_url are required");
-            return;
-        }
-        pool_->add_backend(cfg);
-        Json resp = Json::object();
-        resp["added"] = cfg.id;
-        resp["backends"] = pool_->status_json();
-        send_json(fd, 201, resp);
-        return;
-    }
-    if (req.method == "DELETE" && req.path.size() > std::string("/v1/admin/backends/").size()) {
-        std::string bid = req.path.substr(std::string("/v1/admin/backends/").size());
-        if (!pool_->remove_backend(bid)) {
-            send_anthropic_error(fd, 404, "not_found_error", "Backend not found: " + bid);
-            return;
-        }
-        Json resp = Json::object();
-        resp["removed"] = bid;
-        send_json(fd, 200, resp);
-        return;
-    }
-    send_anthropic_error(fd, 405, "invalid_request_error", "Unsupported method on /v1/admin/backends");
 }
 
 }  // namespace qwen4

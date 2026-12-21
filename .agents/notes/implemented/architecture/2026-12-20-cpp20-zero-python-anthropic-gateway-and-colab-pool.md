@@ -1,29 +1,28 @@
-# Agent Note: Zero-Python C++20 Anthropic gateway, key issuer, and multi-Colab L4 pool router
+# Agent Note: Zero-Python C++20 single-key Anthropic upstream node for Basalt-Ada and Colab L4
 
 Status: implemented
 
 ## Problem
 
-Previously, `src/qwen4_basalt/` and upstream `Basalt-Ada/serve/` required a full Python 3.12 runtime, `.venv`, `aiohttp`, and `jinja2` to configure the engine and expose HTTP APIs over the C++/CUDA `bin/basalt` worker. Meanwhile, scaling usable token volume on Google Colab L4 (72W TDP, 300 GB/s) requires multi-instance Colab pooling, sticky prefix-cache routing, failover across ephemeral Cloudflare Tunnels, and per-key token accounting—none of which belonged in a heavy Python control plane.
+Previously, `src/qwen4_basalt/` and upstream `Basalt-Ada/serve/` required a full Python 3.12 runtime, `.venv`, `aiohttp`, and `jinja2` to configure the engine and expose HTTP APIs over the C++/CUDA `bin/basalt` worker. Meanwhile, multi-backend scheduling and user-level API key management already live in the caller's upper-layer gateway, so duplicating a multi-node pool router, `libcurl` reverse proxy, and multi-key billing ledger inside this upstream node adds unnecessary moving parts and dependencies.
 
 ## Decision
 
-Remove all Python source code, tests, and runtime packages from the repository and `Dockerfile`, replacing them with a single zero-Python **C++20** binary (`qwen4-gateway`, linking only `libcurl` and `pthread`):
+Remove all Python source code and ship a single zero-Python, zero-external-dependency **C++20** upstream binary (`qwen4-gateway`, linking only `pthread`) alongside the complete vendored C++/CUDA `Basalt-Ada` engine source (`engine/`):
 
-1. **Direct C++ stdio IPC to `Basalt-Ada`**: `BasaltEngine` spawns `bin/basalt --serve` directly and speaks `GENT`/`BGENT`, `PROMPT`/`PFREE`, `T`/`BT`, `DONE`/`BDONE`, and `STOP`/`BSTOP`, decoding tokens in C++ via `TokenDecoder` loaded straight from the `.basalt` v2 `tokenizer/vocab.json` section.
-2. **Native Anthropic Messages API**: `Qwen4StreamParser` and `HttpServer` implement `POST /v1/messages` (streaming SSE and non-streaming, `thinking` blocks, `tool_use`/`tool_result`, `tool_choice`, `stop_sequences`) and `/v1/messages/count_tokens` directly in C++20 for out-of-the-box Claude Code compatibility.
-3. **Built-in key issuer and token ledger**: `KeyStore` mints `sk-ant-qwen4-...` keys using `/dev/urandom`, stores SHA-256 hashes in a `0600` JSON ledger, enforces per-key token budgets and revocations, and records `input_tokens`, `cache_read_input_tokens`, and `output_tokens`.
-4. **Multi-Colab L4 pool router and persistent watchdog**: `PoolRouter` aggregates multiple Colab L4 Cloudflare Tunnel endpoints with background `/health` checks, sticky prefix affinity (preserving KV cache hits), least-inflight load balancing, automatic failover, and zero-buffering SSE pass-through. `scripts/colab-l4-service.sh watchdog` runs continuous keepalive heartbeats and automatic VM re-provisioning with live pool hot-updates when Colab recycles a VM.
-5. **Self-contained C++/CUDA source tree (`engine/`)**: Vendor the complete C++/CUDA `Basalt-Ada` engine source (`engine/CMakeLists.txt`, `engine/cmake/`, `engine/include/`, `engine/src/`, `engine/tools/vision/`) directly into this repository with zero Python files so both `Dockerfile` and Colab VMs build completely offline from this repository without external `git clone`.
+1. **Direct C++ stdio IPC + embedded BPE encoder**: `BasaltEngine` spawns `bin/basalt --serve` directly, speaks `GEN`/`GENT`/`BGEN`/`BGENT`/`T`/`BT`/`DONE`/`BDONE`/`STOP`/`BSTOP`, embeds `engine/src/program/tokenizer/{bpe.cpp,pretok_qwen35.cpp,unicode_flags.cpp}` for exact BPE encoding on packs without engine-side `text_prompt=1`, and decodes streamed tokens via `TokenDecoder` loaded straight from `.basalt`.
+2. **Native Anthropic Messages API**: `Qwen4StreamParser` and `HttpServer` implement `POST /v1/messages` (streaming SSE and non-streaming, `thinking` blocks, `tool_use`/`tool_result`, `tool_choice`, `stop_sequences`), `POST /v1/messages/count_tokens`, `GET /v1/models`, `GET /health`, and `GET /v1/status`.
+3. **Single static upstream API key**: `HttpServer` authenticates `x-api-key` or `Authorization: Bearer` against one static SHA-256 hashed secret (`--api-key` / `--api-key-file` / `BASALT_API_KEY`), delegating multi-tenant key issuance and multi-backend routing to the upper-layer gateway.
+4. **Self-contained source + Colab L4 watchdog**: Vendor the complete C++/CUDA `engine/` tree (zero Python) so `Dockerfile` and Colab VMs build from local sources, and provide a `scripts/colab-l4-service.sh watchdog` daemon (`12s` retry when grabbing L4, `60s` keepalive once healthy) to recover automatically when Colab recycles VMs.
 
 ## Alternatives considered
 
-- **Keep Python `qwen4_basalt` + `Basalt-Ada/serve/`**: Rejected because the user explicitly required removing all Python code in favor of a pure C++ stack, and removing Python also shrinks the single-layer `FROM scratch` Docker image and eliminates virtualenv startup overhead on Colab VMs.
-- **Write custom CUDA kernels and an inference engine from scratch**: Rejected because `Basalt-Ada`'s existing C++/CUDA `sm_89` `qwen4exp` + `DFlash2` kernels already saturate L4's 72W / 300 GB/s hardware envelope (`143–160 tok/s` decode, `2,870 tok/s` prefill). Total token volume scales far faster via `--parallel` batching and multi-Colab L4 pooling than re-implementing CUDA kernels.
-- **Switch inference engine to `llama.cpp`**: Rejected for the primary Colab L4 `Qwen4-35B-A3B` target because `Basalt-Ada`'s `DFlash2` `--spec 8`, `k8v4` KV cache, and 3-tier Engram streaming deliver substantially higher throughput on 24 GB Ada cards.
+- **Keep Python `qwen4_basalt` + `Basalt-Ada/serve/`**: Rejected because removing Python eliminates virtualenv overhead and shrinks the single-layer `FROM scratch` Docker image.
+- **Embed a multi-Colab `PoolRouter` + multi-key `KeyStore` (`libcurl`) inside this repo**: Rejected because the operator already runs an upper-layer multi-backend gateway; removing `PoolRouter` and `KeyStore` removes the `libcurl` build/runtime dependency entirely and keeps this repo focused on fast, reliable single-node upstream inference.
+- **Write custom CUDA kernels from scratch**: Rejected because `Basalt-Ada`'s vendored `sm_89` `qwen4exp` + `DFlash2` kernels already saturate L4's 72W / 300 GB/s hardware envelope.
 
 ## Consequences
 
-- Zero Python files remain in the repository or inside the shipped Docker image (`scripts/verify-single-layer.sh` fails if `python3`, `.venv`, or `serve/` appears in the image).
-- `qwen4-gateway` compiles cleanly on macOS (`clang++`) and Linux (`g++` / Docker / Colab VM) in under 5 seconds.
-- First-time `.gguf` to `.basalt` conversion is no longer bundled in the runtime image; Colab VMs restore verified `.basalt` packs from Google Drive or `BASALT_PACK_URL`.
+- Zero Python files and zero third-party C++ libraries (only standard C++20 + `pthread`) are needed to build and test `qwen4-gateway`.
+- `scripts/verify-single-layer.sh` enforces both `len(.RootFS.Layers) == 1` and absence of `python3`, `.venv`, and `serve/`.
+- Each Colab L4 instance exposes one HTTPS Cloudflare Tunnel endpoint + one static upstream API key for direct registration in any upper-layer gateway.
