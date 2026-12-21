@@ -4,7 +4,7 @@ PLATFORM ?= linux/amd64
 PORT ?= 18080
 BUILD_DIR ?= build
 
-.PHONY: build-cpp test build build-all-in-one verify-image up down logs smoke-test colab-up colab-pool-up colab-pool-start colab-key-create colab-key-list colab-status colab-logs colab-down governance check
+.PHONY: build-cpp test build build-all-in-one verify-image up down logs smoke-test colab-up colab-watchdog colab-pool-up colab-pool-start colab-key-create colab-key-list colab-status colab-logs colab-down governance check
 
 build-cpp:
 	cmake -S . -B $(BUILD_DIR) -DCMAKE_BUILD_TYPE=Release
@@ -40,6 +40,9 @@ smoke-test:
 
 colab-up:
 	bash scripts/colab-l4-service.sh up
+
+colab-watchdog:
+	bash scripts/colab-l4-service.sh watchdog
 
 colab-pool-up:
 	bash scripts/colab-l4-service.sh pool-up --count 2

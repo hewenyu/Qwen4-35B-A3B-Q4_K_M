@@ -8,6 +8,7 @@
 cpp/include/qwen4/ C++20 headers (JSON, SHA-256, BASALTMF v2 & BPE decoder, presets, Qwen4 protocol, Basalt IPC, KeyStore, PoolRouter, HTTP server)
 cpp/src/           C++20 implementation and `qwen4-gateway` CLI entrypoint
 cpp/tests/         C++20 unit/integration tests and mock `basalt --serve` worker binary
+engine/            vendored complete C++/CUDA `Basalt-Ada` inference engine source (zero Python; compiles `sm_89` `qwen4exp`)
 profiles/          calibrated hot-expert placement profile (qwen4exp-40x256.prof)
 scripts/           container entrypoint, Colab L4 pool automation, single-layer verifier, governance gates
 docs/              current-state architecture, configuration, benchmark results, and deployment cookbooks

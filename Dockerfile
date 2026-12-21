@@ -21,8 +21,6 @@ FROM docker.io/library/ubuntu:${UBUNTU_TAG} AS builder
 ARG CUDA_APT_VERSION
 ARG CUDA_DOT_VERSION
 ARG CUDA_REPO_URL
-ARG BASALT_ADA_REPO=https://github.com/KurrynDev13/Basalt-Ada.git
-ARG BASALT_ADA_REF=45fdef3656ee1d90ce37b7328897f4b2dfbc6b13
 ARG CUDA_ARCH=89
 ARG BASALT_MODELS=qwen4exp
 
@@ -37,7 +35,6 @@ RUN apt-get update \
         ca-certificates \
         cmake \
         curl \
-        git \
         libcurl4-openssl-dev \
         ninja-build \
     && curl -fsSL "${CUDA_REPO_URL}/cuda-keyring_1.1-1_all.deb" -o /tmp/cuda-keyring.deb \
@@ -51,10 +48,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/basalt
-RUN git init . \
-    && git remote add origin "${BASALT_ADA_REPO}" \
-    && git fetch --depth 1 origin "${BASALT_ADA_REF}" \
-    && git checkout FETCH_HEAD
+COPY engine/ /opt/basalt/
 
 RUN cmake -S . -B build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \

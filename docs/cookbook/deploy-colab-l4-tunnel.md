@@ -69,7 +69,17 @@ curl -X POST http://127.0.0.1:18080/v1/admin/backends \
   -d '{"id":"qwen4-l4-3","base_url":"https://xxxx.trycloudflare.com","api_key":"<NODE_KEY>","max_inflight":4}'
 ```
 
-## Step 4: Monitor or stop billing
+## Step 4: Persistent watchdog (keepalive & auto-recovery)
+
+Because Google Colab recycles idle or long-lived VMs, run the persistent watchdog daemon to send periodic heartbeats, monitor `/health`, and automatically re-provision + hot-update the local pool router if Colab evicts the VM:
+
+```sh
+make colab-watchdog
+# Or customize interval / session:
+bash scripts/colab-l4-service.sh watchdog --session qwen4-l4-1 --interval 90
+```
+
+## Step 5: Monitor or stop billing
 
 ```sh
 make colab-status

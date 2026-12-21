@@ -8,7 +8,7 @@
 
 面向 **Google Colab NVIDIA L4 (`sm_89`, 24 GB)** 与 Ada 工作站的 **纯 C++20 零 Python 运行时** `Qwen4-35B-A3B` 推理服务：
 
-- **全栈纯 C++20 / CUDA（零 Python）**：删除全部 Python 控制面与 `serve/` HTTP 层；单二进制 `qwen4-gateway` 通过 POSIX 管道直连 `KurrynDev13/Basalt-Ada` C++/CUDA 引擎（`bin/basalt --serve`），内置 `BASALTMF` v2 校验器与 GPT-2 字节级 BPE 增量 UTF-8 解码器。
+- **全栈纯 C++20 / CUDA 全源码自包含（零 Python）**：本仓库完整包含底层推理引擎 C++/CUDA 源码（`engine/`，`Basalt-Ada` `sm_89` + `qwen4exp` + `DFlash2`）与上层 C++20 网关源码（`cpp/`，`qwen4-gateway`），编译 Docker 镜像或 Colab 节点无需任何外部 `git clone` 或 Python 运行时；单二进制 `qwen4-gateway` 通过 POSIX 管道直连 `bin/basalt --serve`，内置 `BASALTMF` v2 校验器与 GPT-2 字节级 BPE 增量 UTF-8 解码器。
 - **原生完整 Anthropic Messages API（直连 Claude Code）**：支持 `POST /v1/messages`（流式 SSE 与非流式）、`thinking` 思考块（`budget_tokens` / `effort`）、`tool_use` / `tool_result` 与 `tool_choice` 强制工具调用、`stop_sequences`、`POST /v1/messages/count_tokens` 与 `GET /v1/models`。
 - **多 Key 签发与 Token 账本**：内置 CSPRNG Key 签发器（`sk-ant-qwen4-...`）、SHA-256 常量时间鉴权（`x-api-key` / `Authorization: Bearer`）、单 Key Token 预算上限、实时统计 `input_tokens` / `cache_read_input_tokens` / `output_tokens` 与随时吊销。
 - **多台 Colab L4 池化聚吞吐 + Cloudflare Tunnel**：支持同时拉起多台 Google Colab L4，通过 `qwen4-gateway pool` 聚合为单一 Anthropic 入口；支持 **Prefix KV 缓存亲和路由** + **最小并发负载均衡** + **故障自动切换**，把单机 `143–160 tok/s` 线性扩展到多卡总吞吐。
