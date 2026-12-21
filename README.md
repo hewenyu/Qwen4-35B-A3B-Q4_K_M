@@ -38,7 +38,7 @@
 | **[`pi`](https://github.com/badlogic/pi-mono/tree/main/packages/coding-agent)** (`@mariozechner/pi-coding-agent`) | **推荐轻量极速执行器** | 极低系统提示词开销，暖态 `192–196 tok/s`（前缀命中 `99.8%`）；配合军师方案 `102.55s`、`0` 工具错误、`19/19`（含全部隐藏对抗测试）100% 通过 |
 | **[`omp`](https://omp.sh/)** (`19.8.6`) | 不推荐 | `--thinking low` 易陷入过度思考超时，`--thinking off` 出现多次 `edit` 匹配失败与异步缺陷 |
 
-> **最佳实践**：用强模型（如 `GLM-5.3`）做“军师”负责 Plan Mode、架构拆解与 TodoList（单步控制在 `200–600` 行 / `2–5` 文件 + 明确测试命令），将 `Qwen4-35B-A3B`（默认 `BASALT_THINKING_MODE=off`）作为高速执行层，可稳定串联完成 **`2,000–3,000+` 行**工程任务；连续 2 轮同一测试未过时交回军师诊断。
+> **统一推荐架构**：在前置聚合网关用同一把 API Key 暴露两个模型——**Claude Code 主会话固定 `GLM-5.3`**（负责 Plan Mode、架构拆解、`TodoWrite` 与最终 Review），并将 **`qwen4-executor` 专用执行 Subagent**（及快速辅助槽位）统一路由到 `Qwen4-35B-A3B`（默认 `BASALT_THINKING_MODE=off`）。单条 Todo 控制在 `200–600` 行 / `2–5` 文件 + 明确测试命令，可稳定串联完成 **`2,000–3,000+` 行**工程任务；连续 2 轮同一测试未过时立刻交回主会话诊断。完整配置见 [docs/cookbook/claude-code-and-pi-harness.md](docs/cookbook/claude-code-and-pi-harness.md)。
 
 ---
 

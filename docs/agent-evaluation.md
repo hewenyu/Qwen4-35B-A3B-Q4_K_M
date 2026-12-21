@@ -42,7 +42,7 @@ Direct single-shot probes without `<think>` scratchpad:
 ## Workload Sizing & Practical Operating Envelope
 
 - **Sweet spot per Todo step**: **`200–600` LOC across `2–5` files** with an explicit test command. Chained across Todo items in `Claude Code` or `pi`, the model sustains **`2,000–3,000+` LOC** changes reliably (verified up to 7,001-line 20-file repos).
-- **Recommended architecture**: Pair a frontier/strong **Advisor (Planner)** model (e.g., `GLM-5.3` handling Plan Mode, architecture, Todo decomposition, and final review) with **`Qwen4-35B-A3B` (`BASALT_THINKING_MODE=off`) as the high-speed Executor** (`140–196 tok/s`).
+- **Recommended architecture**: Keep the Claude Code main session pinned to a strong **Advisor Orchestrator** (`GLM-5.3` via `"model": "opus"` for Plan Mode, `TodoWrite` decomposition, concurrency design, and final review) and route the dedicated **`qwen4-executor` Subagent** (plus `haiku`/fast helper slots) over a single-key aggregator gateway to **`Qwen4-35B-A3B` (`BASALT_THINKING_MODE=off`)** (`140–196 tok/s`).
 - **Escalation guardrail**: Escalate back to the Advisor whenever a task requires inventing complex lock/async state machines from scratch or when the `thinking=off` executor fails the same test **2 consecutive turns**.
 
 For concrete setup steps, see [docs/cookbook/claude-code-and-pi-harness.md](cookbook/claude-code-and-pi-harness.md).

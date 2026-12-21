@@ -2,19 +2,17 @@
 
 This guide configures **Claude Code** (recommended primary harness) and **`pi`** (recommended lightweight executor) against `qwen4-gateway` running in default fast-executor mode (`BASALT_THINKING_MODE=off`, `--parallel 1 --kv q4_0 --spec 8`, `256K` context). See [docs/agent-evaluation.md](../agent-evaluation.md) for measured harness benchmarks and [docs/configuration.md](../configuration.md) for gateway flags.
 
-## 1. Claude Code (Single-Key Aggregator: Advisor + Executor)
+## 1. Claude Code (Recommended Standard: `GLM-5.3` Main Orchestrator + `qwen4-executor` Subagent)
 
 Install [Claude Code](https://docs.anthropic.com/en/docs/claude-code/overview) (`npm i -g @anthropic-ai/claude-code`).
 
-When an upstream aggregator gateway (OneAPI, NewAPI, LiteLLM, or a custom Anthropic router) exposes both your **Advisor model** (e.g., `GLM-5.3`) and **`Qwen4-35B-A3B`** under **one `ANTHROPIC_BASE_URL` and one `ANTHROPIC_API_KEY`**, map Claude Code's native `opus` / `sonnet` / `haiku` slots in `~/.claude/settings.json`:
+When your upstream aggregator gateway exposes both **`GLM-5.3`** (Advisor/Orchestrator) and **`Qwen4-35B-A3B`** (Fast Executor) behind **one `ANTHROPIC_BASE_URL` and one `ANTHROPIC_API_KEY`**, lock the main conversation to `GLM-5.3` (`opus`) and route all subagents and fast helper calls to `Qwen4-35B-A3B`.
 
-### Pattern A — `opusplan` Auto-Switch (Recommended for Solo Coding)
-
-Claude Code's built-in `opusplan` mode automatically uses `opus` (`GLM-5.3`) in **Plan Mode** (`Shift+Tab`) and switches to `sonnet` (`Qwen4-35B-A3B`) for **Execution Mode**, while routing all subagents and helper calls to `Qwen4-35B-A3B`:
+### Step 1 — Configure `~/.claude/settings.json`
 
 ```json
 {
-  "model": "opusplan",
+  "model": "opus",
   "env": {
     "ANTHROPIC_BASE_URL": "https://<your-aggregator-gateway>",
     "ANTHROPIC_API_KEY": "<SINGLE_AGGREGATOR_KEY>",
@@ -28,14 +26,7 @@ Claude Code's built-in `opusplan` mode automatically uses `opus` (`GLM-5.3`) in 
 }
 ```
 
-Workflow:
-1. Press `Shift+Tab` into **Plan Mode** -> `GLM-5.3` reads context, designs data structures/interfaces, and produces a concrete Todo plan.
-2. Approve the plan -> Claude Code switches automatically to `Qwen4-35B-A3B` (`BASALT_THINKING_MODE=off`, `140–196 tok/s`) to implement files and run tests.
-3. If `Qwen4-35B-A3B` fails the same test **2 consecutive turns**, run `/model opus` (or re-enter Plan Mode) for 1 turn so `GLM-5.3` diagnoses the root cause and updates the plan, then return to `/model opusplan`.
-
-### Pattern B — Advisor Orchestrator + Executor Subagent (Best for Large Multi-Module Tasks)
-
-Keep `"model": "opus"` (`GLM-5.3`) as the main conversation orchestrator (`TodoWrite`, design, final review) while keeping `CLAUDE_CODE_SUBAGENT_MODEL` / `ANTHROPIC_DEFAULT_HAIKU_MODEL` mapped to `Qwen4-35B-A3B`. Add a dedicated executor agent in `.claude/agents/qwen4-executor.md`:
+### Step 2 — Add the Dedicated Executor Subagent (`.claude/agents/qwen4-executor.md`)
 
 ```markdown
 ---
@@ -49,32 +40,26 @@ Edit only the listed target files, run the specified build/test command, and rep
 If the same test fails twice in a row, stop immediately and return the failure trace to the planner.
 ```
 
-Add this routing rule to your project `CLAUDE.md` so the main `GLM-5.3` session delegates cleanly:
+### Step 3 — Add Delegation Rules to Project `CLAUDE.md`
 
 ```markdown
 ## Execution Routing
-- Use Plan Mode / `TodoWrite` to break work into steps of 200-600 LOC (2-5 files) with explicit interfaces, edge cases, and one test command per step.
-- Delegate concrete implementation and test-writing steps to the `qwen4-executor` subagent.
-- Keep architecture design, concurrency/lock debugging, and final diff review in the main session; never let `qwen4-executor` retry the same failing test more than twice.
+- Main session (`GLM-5.3`) owns Plan Mode, `TodoWrite` decomposition, architecture/concurrency design, and final diff review.
+- Break work into Todo items of 200-600 LOC (2-5 files) with explicit interfaces, edge cases, and one verification command per step.
+- Delegate concrete implementation and test-writing steps to the `qwen4-executor` subagent (`Qwen4-35B-A3B`, `BASALT_THINKING_MODE=off`).
+- Never let `qwen4-executor` retry the same failing test more than twice; escalate failures back to the main session to revise the plan.
 ```
 
-### Pattern C — Direct Single-Model Connection (No Aggregator)
+### Optional Alternative — `opusplan` Auto-Switch (Single-Thread Solo Coding)
 
-```sh
-export ANTHROPIC_BASE_URL="https://<your-tunnel-or-127.0.0.1:18080>"
-export ANTHROPIC_API_KEY="<NODE_API_KEY>"
-export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+If you prefer automatic Plan/Execution switching inside one thread without dispatching subagents, change `"model"` in `~/.claude/settings.json` from `"opus"` to `"opusplan"`. Plan Mode (`Shift+Tab`) runs on `GLM-5.3` (`opus`), and approving the plan switches execution automatically to `Qwen4-35B-A3B` (`sonnet`).
 
-claude --model Qwen4-35B-A3B
-```
+### Upstream Aggregator & Concurrency Notes
 
-Because `qwen4-gateway` defaults to `BASALT_THINKING_MODE=off`, Claude Code requests carrying `"thinking": {"type": "adaptive"}` skip `<think>` loops automatically. Start the gateway with `--thinking-mode auto` if you want bounded `<think>` (`adaptive` defaults to `low`) for standalone open-ended tasks.
-
-### Upstream Aggregator Routing Notes
-
-- **Model ID pass-through**: Route `"model": "Qwen4-35B-A3B"` to your `qwen4-gateway` endpoint (`POST /v1/messages`) and `"model": "GLM-5.3"` to your advisor upstream; keep `anthropic-version` and `stream: true` SSE untouched.
-- **No synthetic tool injection**: Do not inject extra built-in tools inside `qwen4-gateway`; bridge any extra MCP/web-search tools in Claude Code or the aggregator layer.
-- **Concurrency sizing**: Single-user `opusplan` or sequential subagents run fastest on `--parallel 1 --kv q4_0 --spec 8` (`140–196 tok/s`). If you routinely dispatch 4+ parallel `qwen4-executor` subagents simultaneously, start `qwen4-gateway` with `--parallel 4 --kv int8` (or `--parallel 8 --kv int8`).
+- **Single-key model routing**: Forward `"model": "Qwen4-35B-A3B"` to `qwen4-gateway` (`POST /v1/messages`) and `"model": "GLM-5.3"` to your advisor backend, preserving `anthropic-version` and SSE streaming.
+- **No synthetic tool injection**: Keep `qwen4-gateway` tool-neutral; bridge web search or extra MCP tools in Claude Code or the aggregator gateway.
+- **Concurrency sizing**: Sequential `qwen4-executor` delegation runs fastest on `--parallel 1 --kv q4_0 --spec 8` (`140–196 tok/s`). If your main session routinely dispatches 4+ parallel `qwen4-executor` subagents simultaneously, start `qwen4-gateway` with `--parallel 4 --kv int8` (or `--parallel 8 --kv int8`).
+- **Direct standalone testing (no aggregator)**: Set `ANTHROPIC_BASE_URL` to your `qwen4-gateway` URL, `ANTHROPIC_API_KEY` to `<NODE_API_KEY>`, and run `claude --model Qwen4-35B-A3B`.
 
 ## 2. `pi` (`@mariozechner/pi-coding-agent`, Recommended Lightweight Executor)
 
@@ -119,4 +104,4 @@ pi --model qwen4-local/Qwen4-35B-A3B --no-session -p "$(cat plan.md)"
 
 ## 3. Why `omp` Is Not Recommended
 
-In controlled testing ([docs/agent-evaluation.md](../agent-evaluation.md)), [`omp`](https://omp.sh/) (`19.8.6`) hung in overthinking under `--thinking low` and suffered repeated `edit` match failures plus sync/async defects under `--thinking off`. Prefer **Claude Code** for full advisor+executor workflows or **`pi`** for minimal fast execution.
+In controlled testing ([docs/agent-evaluation.md](../agent-evaluation.md)), [`omp`](https://omp.sh/) (`19.8.6`) hung in overthinking under `--thinking low` and suffered repeated `edit` match failures plus sync/async defects under `--thinking off`. Prefer **Claude Code** (`GLM-5.3` main + `qwen4-executor` subagent) for full project workflows or **`pi`** for minimal fast execution.
