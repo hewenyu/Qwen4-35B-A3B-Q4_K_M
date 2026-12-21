@@ -550,15 +550,17 @@ EOF
 run_watchdog() {
     local session="$1"
     local interval_s="$2"
-    local parallel="$3"
-    local kv_mode="$4"
-    local pool_url="$5"
+    local retry_interval_s="$3"
+    local parallel="$4"
+    local kv_mode="$5"
+    local pool_url="$6"
     local key
     key="$(resolve_node_api_key "")"
     local ep_file="${COLAB_ENDPOINTS_DIR}/${session}.json"
+    local debug_log="${COLAB_DATA_DIR}/watchdog-debug.log"
     local fails=0
 
-    echo "[watchdog] Starting persistent Colab L4 keepalive & auto-recovery for '${session}' (interval=${interval_s}s)"
+    echo "[watchdog] Starting persistent Colab L4 watchdog for '${session}' (retry=${retry_interval_s}s, keepalive=${interval_s}s)"
     while true; do
         local healthy=0
         local need_bootstrap=0
@@ -567,7 +569,6 @@ run_watchdog() {
             url="$(jq -r '.anthropic_base_url // ""' "${ep_file}")"
             if [[ -n "${url}" ]] && curl -fsS -m 10 "${url}/health" 2>/dev/null | grep -q '"loaded":true'; then
                 healthy=1
-                # Lightweight Colab kernel heartbeat to prevent idle VM reclamation
                 printf 'print("HB_OK")\n' | colab_cmd exec -s "${session}" --timeout 20 >/dev/null 2>&1 || true
             fi
         else
@@ -576,24 +577,29 @@ run_watchdog() {
 
         if [[ "${healthy}" == "1" ]]; then
             fails=0
-            echo "[watchdog] $(date -u +%H:%M:%SZ) ${session} HEALTHY"
+            echo "[watchdog] $(date -u +%H:%M:%SZ) ${session} HEALTHY (next check in ${interval_s}s)"
+            sleep "${interval_s}"
         else
             fails=$((fails + 1))
             if [[ "${need_bootstrap}" == "1" || "${fails}" -ge 2 ]]; then
-                echo "[watchdog] $(date -u +%H:%M:%SZ) Provisioning/recovering '${session}'..."
-                if (COLAB_MAX_ASSIGN_ATTEMPTS=3 ensure_colab_session "${session}" && \
+                echo "[watchdog] $(date -u +%H:%M:%SZ) Attempt #${fails}: grabbing Colab ${COLAB_GPU} for '${session}'..."
+                if (COLAB_MAX_ASSIGN_ATTEMPTS=1 ensure_colab_session "${session}" >>"${debug_log}" 2>&1 && \
                     ensure_drive_mounted "${session}" "${COLAB_MOUNT_DRIVE}" && \
                     deploy_cpp_node "${session}" "${key}" "${parallel}" "${kv_mode}" "${CF_TUNNEL_TOKEN}" "${CF_PUBLIC_URL}" "${COLAB_MOUNT_DRIVE}" "${COLAB_DRIVE_DIR}" "false" "${pool_url}"); then
                     fails=0
-                    echo "[watchdog] $(date -u +%H:%M:%SZ) Recovery succeeded for '${session}'!"
+                    echo "[watchdog] $(date -u +%H:%M:%SZ) SUCCESS! '${session}' is LIVE and registered in pool."
+                    sleep "${interval_s}"
                 else
-                    echo "[watchdog] $(date -u +%H:%M:%SZ) Colab L4 busy or recovery failed; retrying in ${interval_s}s." >&2
+                    local reason
+                    reason="$(grep -E 'ColabRequestError|SSLError|ERROR:' "${debug_log}" 2>/dev/null | tail -n 1 || echo '503 / unavailable')"
+                    echo "[watchdog] $(date -u +%H:%M:%SZ) Attempt #${fails} failed (${reason}); retrying in ${retry_interval_s}s..."
+                    sleep "${retry_interval_s}"
                 fi
             else
-                echo "[watchdog] $(date -u +%H:%M:%SZ) ${session} probe failed (${fails}/2); rechecking next cycle."
+                echo "[watchdog] $(date -u +%H:%M:%SZ) ${session} probe failed (${fails}/2); rechecking in ${retry_interval_s}s..."
+                sleep "${retry_interval_s}"
             fi
         fi
-        sleep "${interval_s}"
     done
 }
 
@@ -664,7 +670,8 @@ case "${cmd}" in
 
     watchdog)
         sess="${COLAB_SESSION}"
-        interval=90
+        interval=60
+        retry_interval=12
         par="${BASALT_PARALLEL}"
         kv="${BASALT_KV}"
         pool_url="http://127.0.0.1:${BASALT_PORT}"
@@ -672,6 +679,7 @@ case "${cmd}" in
             case "$1" in
                 --session) sess="$2"; shift 2 ;;
                 --interval) interval="$2"; shift 2 ;;
+                --retry-interval) retry_interval="$2"; shift 2 ;;
                 --parallel) par="$2"; shift 2 ;;
                 --kv) kv="$2"; shift 2 ;;
                 --pool-url) pool_url="$2"; shift 2 ;;
@@ -679,7 +687,7 @@ case "${cmd}" in
                 *) echo "Unknown option: $1" >&2; exit 1 ;;
             esac
         done
-        run_watchdog "${sess}" "${interval}" "${par}" "${kv}" "${pool_url}"
+        run_watchdog "${sess}" "${interval}" "${retry_interval}" "${par}" "${kv}" "${pool_url}"
         ;;
 
     pool-up)
