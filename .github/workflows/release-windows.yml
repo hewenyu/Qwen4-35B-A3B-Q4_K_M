@@ -43,7 +43,7 @@ jobs:
         with:
           cuda: "13.0.2"
           method: "network"
-          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "curand_dev", "thrust", "cuobjdump"]'
+          sub-packages: '["nvcc", "crt", "cudart", "cublas", "cublas_dev", "curand_dev", "thrust", "cuobjdump"]'
 
       - name: Expose CUDA bin and bin\x64 on PATH
         shell: pwsh
