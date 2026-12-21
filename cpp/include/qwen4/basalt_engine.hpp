@@ -11,6 +11,7 @@
 #include <thread>
 #include <vector>
 
+#include "basalt/program/tokenizer.hpp"
 #include "qwen4/basalt_pack.hpp"
 #include "qwen4/json.hpp"
 #include "qwen4/presets.hpp"
@@ -107,6 +108,8 @@ private:
     EngineLaunchOptions options_;
     HardwarePreset preset_;
     TokenDecoder decoder_;
+    mutable std::mutex tok_mu_;
+    basalt::program::Tokenizer local_tokenizer_;
 
     mutable std::mutex state_mu_;
     std::condition_variable ready_cv_;

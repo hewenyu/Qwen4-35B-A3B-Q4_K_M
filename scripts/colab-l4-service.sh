@@ -68,7 +68,7 @@ colab_run_bash() {
     local timeout_s="${3:-1800}"
     local b64
     b64="$(base64 < "${bash_script_path}" | tr -d '\r\n')"
-    printf 'import base64,subprocess,sys\nopen("/tmp/qwen4_vm.sh","wb").write(base64.b64decode("%s"))\nrc=subprocess.call(["bash","/tmp/qwen4_vm.sh"])\nif rc!=0: sys.exit(rc)\n' "${b64}" \
+    printf 'import base64,subprocess,sys\nopen("/tmp/qwen4_vm.sh","wb").write(base64.b64decode("%s"))\np=subprocess.Popen(["bash","/tmp/qwen4_vm.sh"],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)\nfor line in p.stdout:\n  print(line,end="",flush=True)\nrc=p.wait()\nif rc!=0: sys.exit(rc)\n' "${b64}" \
         | colab_cmd exec -s "${session}" --timeout "${timeout_s}"
 }
 
@@ -234,7 +234,7 @@ deploy_cpp_node() {
 
     require_tool jq
     local cpp_tar_b64
-    cpp_tar_b64="$(COPYFILE_DISABLE=1 tar -czf - -C "${REPO_ROOT}" CMakeLists.txt cpp | base64 | tr -d '\r\n')"
+    cpp_tar_b64="$(COPYFILE_DISABLE=1 tar -czf - -C "${REPO_ROOT}" CMakeLists.txt cpp engine/include engine/src/program/tokenizer | base64 | tr -d '\r\n')"
 
     if [[ "${build_engine}" == "true" ]]; then
         echo "[colab-cpp] Uploading full vendored C++/CUDA engine/ source to '${session}'..."
@@ -329,7 +329,7 @@ if [[ ! -x /opt/basalt/bin/qwen4-gateway || "\${BUILD_ENGINE}" == "true" ]]; the
     fi
     rm -rf /tmp/qwen4-src && mkdir -p /tmp/qwen4-src
     printf '%s' "${cpp_tar_b64}" | base64 -d | tar -xzf - -C /tmp/qwen4-src
-    g++ -O3 -std=c++20 -pthread -I/tmp/qwen4-src/cpp/include \
+    g++ -O3 -std=c++20 -pthread -I/tmp/qwen4-src/cpp/include -I/tmp/qwen4-src/engine/include \
         /tmp/qwen4-src/cpp/src/json.cpp \
         /tmp/qwen4-src/cpp/src/sha256.cpp \
         /tmp/qwen4-src/cpp/src/basalt_pack.cpp \
@@ -340,6 +340,9 @@ if [[ ! -x /opt/basalt/bin/qwen4-gateway || "\${BUILD_ENGINE}" == "true" ]]; the
         /tmp/qwen4-src/cpp/src/pool_router.cpp \
         /tmp/qwen4-src/cpp/src/http_server.cpp \
         /tmp/qwen4-src/cpp/src/main.cpp \
+        /tmp/qwen4-src/engine/src/program/tokenizer/bpe.cpp \
+        /tmp/qwen4-src/engine/src/program/tokenizer/pretok_qwen35.cpp \
+        /tmp/qwen4-src/engine/src/program/tokenizer/unicode_flags.cpp \
         -lcurl -o /opt/basalt/bin/qwen4-gateway
     strip --strip-unneeded /opt/basalt/bin/qwen4-gateway || true
     rm -rf /tmp/qwen4-src

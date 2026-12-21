@@ -18,10 +18,14 @@ add_library(qwen4_core STATIC
     cpp/src/key_store.cpp
     cpp/src/pool_router.cpp
     cpp/src/http_server.cpp
+    engine/src/program/tokenizer/bpe.cpp
+    engine/src/program/tokenizer/pretok_qwen35.cpp
+    engine/src/program/tokenizer/unicode_flags.cpp
 )
 
 target_include_directories(qwen4_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/cpp/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine/include
 )
 
 target_link_libraries(qwen4_core PUBLIC

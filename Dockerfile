@@ -60,6 +60,8 @@ RUN cmake -S . -B build -G Ninja \
 
 COPY CMakeLists.txt /tmp/qwen4-gateway/CMakeLists.txt
 COPY cpp /tmp/qwen4-gateway/cpp
+COPY engine/include /tmp/qwen4-gateway/engine/include
+COPY engine/src/program/tokenizer /tmp/qwen4-gateway/engine/src/program/tokenizer
 
 RUN cmake -S /tmp/qwen4-gateway -B /tmp/qwen4-gateway/build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \

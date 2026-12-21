@@ -12,6 +12,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+namespace basalt::program::tokenizer {
+void pretok_qwen35(const char* text, size_t size, std::vector<size_t>& ends);
+}
+
 namespace qwen4 {
 
 namespace {
@@ -40,13 +44,25 @@ BasaltEngine::~BasaltEngine() {
 }
 
 bool BasaltEngine::start(std::string* error) {
-    // 1. Validate .basalt pack and load BPE token decoder directly from the pack.
+    // 1. Validate .basalt pack and load BPE token decoder + encoder directly from the pack.
     try {
         PackInspection pack = inspect_basalt_pack(options_.model_path);
         std::string derr;
         if (!decoder_.load_from_pack(pack, &derr)) {
             if (error) *error = "Failed to load tokenizer from pack: " + derr;
             return false;
+        }
+        if (pack.sections.contains("tokenizer/vocab.json") &&
+            pack.sections.contains("tokenizer/merges.txt") &&
+            pack.sections.contains("tokenizer/token_type.json")) {
+            std::string vj = read_pack_section(pack, "tokenizer/vocab.json");
+            std::string mj = read_pack_section(pack, "tokenizer/merges.txt");
+            std::string tj = read_pack_section(pack, "tokenizer/token_type.json");
+            std::string terr;
+            local_tokenizer_.set_pretokenize(basalt::program::tokenizer::pretok_qwen35);
+            if (!local_tokenizer_.load(vj, mj, tj, terr)) {
+                std::fprintf(stderr, "[qwen4-gateway] note: local BPE encoder skipped (%s)\n", terr.c_str());
+            }
         }
     } catch (const std::exception& exc) {
         if (error) *error = exc.what();
@@ -590,33 +606,87 @@ GenerationResult BasaltEngine::generate(
         }
     };
 
-    // Build GENT or BGENT command header
-    std::ostringstream hdr;
-    if (use_batch) {
-        hdr << "BGENT " << slot->slot_id << " " << req.max_new_tokens;
+    bool use_text_ipc = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        use_text_ipc = supports_text_prompt_;
+    }
+
+    std::string wire_cmd;
+    std::string wire_payload;
+    int64_t local_prompt_tokens = -1;
+
+    if (use_text_ipc) {
+        std::ostringstream hdr;
+        if (use_batch) {
+            hdr << "BGENT " << slot->slot_id << " " << req.max_new_tokens;
+        } else {
+            hdr << "GENT " << req.max_new_tokens;
+        }
+        char num[64];
+        if (req.temperature > 0.0) {
+            std::snprintf(num, sizeof(num), "%.4f", req.temperature);
+            hdr << " temperature=" << num;
+        }
+        if (req.top_p > 0.0 && req.top_p < 1.0) {
+            std::snprintf(num, sizeof(num), "%.4f", req.top_p);
+            hdr << " top_p=" << num;
+        }
+        if (req.top_k > 0) hdr << " top_k=" << req.top_k;
+        if (req.seed.has_value()) hdr << " seed=" << *req.seed;
+        if (req.clip_max_new) hdr << " clip=1";
+        hdr << " " << req.prompt.size() << "\n";
+        wire_cmd = hdr.str();
+        wire_payload = req.prompt;
     } else {
-        hdr << "GENT " << req.max_new_tokens;
+        std::vector<int32_t> tids;
+        std::string terr;
+        {
+            std::lock_guard<std::mutex> tlk(tok_mu_);
+            if (!local_tokenizer_.loaded()) {
+                release_batch_slot();
+                err_res.error = "Engine lacks text_prompt=1 and pack has no merges.txt for local BPE encoding";
+                return err_res;
+            }
+            if (!local_tokenizer_.encode(req.prompt, true, {}, tids, terr) || tids.empty()) {
+                release_batch_slot();
+                err_res.error = "Local BPE tokenization failed: " + terr;
+                return err_res;
+            }
+        }
+        local_prompt_tokens = static_cast<int64_t>(tids.size());
+        int64_t effective_max_new = req.max_new_tokens;
+        if (req.clip_max_new && max_context_ > 0 && local_prompt_tokens < max_context_) {
+            effective_max_new = std::min<int64_t>(effective_max_new, max_context_ - local_prompt_tokens);
+        }
+        std::ostringstream hdr;
+        if (use_batch) {
+            hdr << "BGEN " << slot->slot_id << " " << effective_max_new;
+        } else {
+            hdr << "GEN " << effective_max_new;
+        }
+        char num[64];
+        if (req.temperature > 0.0) {
+            std::snprintf(num, sizeof(num), "%.4f", req.temperature);
+            hdr << " temperature=" << num;
+        }
+        if (req.top_p > 0.0 && req.top_p < 1.0) {
+            std::snprintf(num, sizeof(num), "%.4f", req.top_p);
+            hdr << " top_p=" << num;
+        }
+        if (req.top_k > 0) hdr << " top_k=" << req.top_k;
+        if (req.seed.has_value()) hdr << " seed=" << *req.seed;
+        hdr << " ";
+        for (size_t i = 0; i < tids.size(); ++i) {
+            if (i > 0) hdr << ',';
+            hdr << tids[i];
+        }
+        hdr << "\n";
+        wire_cmd = hdr.str();
+        if (on_prompt_counted) {
+            on_prompt_counted(local_prompt_tokens);
+        }
     }
-    char num[64];
-    if (req.temperature > 0.0) {
-        std::snprintf(num, sizeof(num), "%.4f", req.temperature);
-        hdr << " temperature=" << num;
-    }
-    if (req.top_p > 0.0 && req.top_p < 1.0) {
-        std::snprintf(num, sizeof(num), "%.4f", req.top_p);
-        hdr << " top_p=" << num;
-    }
-    if (req.top_k > 0) {
-        hdr << " top_k=" << req.top_k;
-    }
-    if (req.seed.has_value()) {
-        hdr << " seed=" << *req.seed;
-    }
-    if (req.clip_max_new) {
-        hdr << " clip=1";
-    }
-    hdr << " " << req.prompt.size() << "\n";
-    std::string header_line = hdr.str();
 
     {
         std::unique_lock<std::mutex> admit_lk;
@@ -627,8 +697,8 @@ GenerationResult BasaltEngine::generate(
         }
         {
             std::lock_guard<std::mutex> wlk(write_mu_);
-            if (stdin_fd_ < 0 || !write_all(header_line.data(), header_line.size()) ||
-                !write_all(req.prompt.data(), req.prompt.size())) {
+            if (stdin_fd_ < 0 || !write_all(wire_cmd.data(), wire_cmd.size()) ||
+                (!wire_payload.empty() && !write_all(wire_payload.data(), wire_payload.size()))) {
                 {
                     std::lock_guard<std::mutex> lk(state_mu_);
                     if (active_solo_ == slot) active_solo_.reset();
@@ -737,6 +807,14 @@ int64_t BasaltEngine::count_tokens(std::string_view prompt, std::string* error) 
         can_rpc = ready_ && alive_ && supports_text_prompt_;
     }
     if (!can_rpc) {
+        std::lock_guard<std::mutex> tlk(tok_mu_);
+        if (local_tokenizer_.loaded()) {
+            std::vector<int32_t> tids;
+            std::string terr;
+            if (local_tokenizer_.encode(prompt, true, {}, tids, terr)) {
+                return static_cast<int64_t>(tids.size());
+            }
+        }
         return std::max<int64_t>(1, static_cast<int64_t>(prompt.size() / 4));
     }
 
