@@ -43,13 +43,15 @@ jobs:
         with:
           cuda: "13.0.2"
           method: "network"
-          sub-packages: '["nvcc", "crt", "cudart", "cublas", "cublas_dev", "curand_dev", "thrust", "cuobjdump"]'
+          sub-packages: '["crt", "cublas", "cublas_dev", "cuda_profiler_api", "cudart", "curand", "curand_dev", "nvcc", "nvptxcompiler", "nvvm", "thrust", "cuobjdump"]'
 
       - name: Expose CUDA bin and bin\x64 on PATH
         shell: pwsh
         run: |
           "$env:CUDA_PATH\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           "$env:CUDA_PATH\bin\x64" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "$env:CUDA_PATH\nvvm\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "$env:CUDA_PATH\nvvm\bin\x64" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           & "$env:CUDA_PATH\bin\nvcc.exe" --version
 
       - name: Build vendored Basalt-Ada engine (sm_${{ env.CUDA_ARCH }}, qwen4exp)
