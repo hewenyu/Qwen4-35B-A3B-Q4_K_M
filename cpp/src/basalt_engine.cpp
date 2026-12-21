@@ -2,15 +2,23 @@
 
 #include <cerrno>
 #include <chrono>
-#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
 #include <sstream>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <csignal>
+#include <fcntl.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 namespace basalt::program::tokenizer {
 void pretok_qwen35(const char* text, size_t size, std::vector<size_t>& ends);
@@ -20,12 +28,47 @@ namespace qwen4 {
 
 namespace {
 
+#ifdef _WIN32
+void close_handle_if_valid(void*& h) {
+    if (h != nullptr && h != INVALID_HANDLE_VALUE) {
+        CloseHandle(static_cast<HANDLE>(h));
+        h = nullptr;
+    }
+}
+
+std::string quote_win_arg(const std::string& arg) {
+    if (arg.empty()) return "\"\"";
+    bool need_quotes = arg.find_first_of(" \t\n\v\"") != std::string::npos;
+    if (!need_quotes) return arg;
+    std::string out = "\"";
+    for (size_t i = 0; i < arg.size(); ++i) {
+        size_t bs = 0;
+        while (i < arg.size() && arg[i] == '\\') {
+            ++bs;
+            ++i;
+        }
+        if (i == arg.size()) {
+            out.append(bs * 2, '\\');
+            break;
+        } else if (arg[i] == '"') {
+            out.append(bs * 2 + 1, '\\');
+            out.push_back('"');
+        } else {
+            out.append(bs, '\\');
+            out.push_back(arg[i]);
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+#else
 void close_if_valid(int& fd) {
     if (fd >= 0) {
         ::close(fd);
         fd = -1;
     }
 }
+#endif
 
 std::vector<std::string> split_ws(std::string_view line) {
     std::vector<std::string> out;
@@ -43,10 +86,49 @@ BasaltEngine::~BasaltEngine() {
     stop();
 }
 
+void BasaltEngine::reconfigure(EngineLaunchOptions options, HardwarePreset preset) {
+    stop();
+    std::lock_guard<std::mutex> lk(state_mu_);
+    options_ = std::move(options);
+    preset_ = std::move(preset);
+    start_error_.clear();
+}
+
+EngineLaunchOptions BasaltEngine::options() const {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    return options_;
+}
+
+std::string BasaltEngine::last_error() const {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    return start_error_;
+}
+
+std::string BasaltEngine::model_alias() const {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    return options_.model_alias;
+}
+
+HardwarePreset BasaltEngine::preset() const {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    return preset_;
+}
+
 bool BasaltEngine::start(std::string* error) {
-    // 1. Validate .basalt pack and load BPE token decoder + encoder directly from the pack.
+    EngineLaunchOptions opts_snap;
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        opts_snap = options_;
+        supports_text_prompt_ = false;
+        engine_commit_.clear();
+        eos_ids_.clear();
+        max_context_ = 0;
+        start_error_.clear();
+    }
+
     try {
-        PackInspection pack = inspect_basalt_pack(options_.model_path);
+        PackInspection pack = inspect_basalt_pack(opts_snap.model_path);
+        std::lock_guard<std::mutex> tlk(tok_mu_);
         std::string derr;
         if (!decoder_.load_from_pack(pack, &derr)) {
             if (error) *error = "Failed to load tokenizer from pack: " + derr;
@@ -69,13 +151,15 @@ bool BasaltEngine::start(std::string* error) {
         return false;
     }
 
-    if (options_.parallel_slots > 1) {
+    {
         std::lock_guard<std::mutex> lk(slot_pool_mu_);
         batch_slots_.clear();
-        for (int i = 0; i < options_.parallel_slots; ++i) {
-            auto s = std::make_shared<PendingSlot>();
-            s->slot_id = i;
-            batch_slots_.push_back(std::move(s));
+        if (opts_snap.parallel_slots > 1) {
+            for (int i = 0; i < opts_snap.parallel_slots; ++i) {
+                auto s = std::make_shared<PendingSlot>();
+                s->slot_id = i;
+                batch_slots_.push_back(std::move(s));
+            }
         }
     }
 
@@ -112,6 +196,63 @@ bool BasaltEngine::spawn_child(std::string* error) {
         return false;
     }
 
+#ifdef _WIN32
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE in_read = nullptr, in_write = nullptr;
+    HANDLE out_read = nullptr, out_write = nullptr;
+    if (!CreatePipe(&in_read, &in_write, &sa, 0) || !CreatePipe(&out_read, &out_write, &sa, 0)) {
+        if (in_read) CloseHandle(in_read);
+        if (in_write) CloseHandle(in_write);
+        if (out_read) CloseHandle(out_read);
+        if (out_write) CloseHandle(out_write);
+        if (error) *error = "CreatePipe() failed";
+        return false;
+    }
+    SetHandleInformation(in_write, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(out_read, HANDLE_FLAG_INHERIT, 0);
+
+    std::string cmdline = quote_win_arg(options_.basalt_bin);
+    for (const auto& a : cli_args) {
+        cmdline.push_back(' ');
+        cmdline.append(quote_win_arg(a));
+    }
+
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = in_read;
+    si.hStdOutput = out_write;
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+
+    PROCESS_INFORMATION pi{};
+    std::vector<char> mutable_cmd(cmdline.begin(), cmdline.end());
+    mutable_cmd.push_back('\0');
+    BOOL ok = CreateProcessA(nullptr, mutable_cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+                             nullptr, nullptr, &si, &pi);
+    CloseHandle(in_read);
+    CloseHandle(out_write);
+    if (!ok) {
+        DWORD code = GetLastError();
+        CloseHandle(in_write);
+        CloseHandle(out_read);
+        if (error) *error = "CreateProcessA(" + options_.basalt_bin + ") failed (Win32 error " + std::to_string(code) + ")";
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        child_proc_ = pi.hProcess;
+        stdin_handle_ = in_write;
+        stdout_handle_ = out_read;
+        stopping_ = false;
+        ready_ = false;
+        alive_ = true;
+        start_error_.clear();
+    }
+#else
     int in_pipe[2] = {-1, -1};
     int out_pipe[2] = {-1, -1};
     if (::pipe(in_pipe) != 0 || ::pipe(out_pipe) != 0) {
@@ -165,12 +306,50 @@ bool BasaltEngine::spawn_child(std::string* error) {
         alive_ = true;
         start_error_.clear();
     }
+#endif
 
     reader_thread_ = std::thread(&BasaltEngine::reader_loop, this);
     return true;
 }
 
 void BasaltEngine::stop() {
+#ifdef _WIN32
+    void* proc_to_wait = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        if (stopping_ && child_proc_ == nullptr && !reader_thread_.joinable()) return;
+        stopping_ = true;
+        proc_to_wait = child_proc_;
+    }
+
+    if (stdin_handle_ != nullptr) {
+        write_line("QUIT\n");
+        std::lock_guard<std::mutex> wlk(write_mu_);
+        close_handle_if_valid(stdin_handle_);
+    }
+
+    if (proc_to_wait != nullptr) {
+        DWORD w = WaitForSingleObject(static_cast<HANDLE>(proc_to_wait), 2000);
+        if (w == WAIT_TIMEOUT) {
+            TerminateProcess(static_cast<HANDLE>(proc_to_wait), 1);
+            WaitForSingleObject(static_cast<HANDLE>(proc_to_wait), 2000);
+        }
+    }
+
+    if (reader_thread_.joinable()) {
+        reader_thread_.join();
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        close_handle_if_valid(stdout_handle_);
+        close_handle_if_valid(child_proc_);
+        alive_ = false;
+        ready_ = false;
+        ready_cv_.notify_all();
+    }
+    slot_pool_cv_.notify_all();
+#else
     int pid_to_wait = -1;
     {
         std::lock_guard<std::mutex> lk(state_mu_);
@@ -218,18 +397,31 @@ void BasaltEngine::stop() {
         reader_thread_.join();
     }
 
-    std::lock_guard<std::mutex> lk(state_mu_);
-    close_if_valid(stdout_fd_);
-    child_pid_ = -1;
-    alive_ = false;
-    ready_ = false;
-    ready_cv_.notify_all();
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        close_if_valid(stdout_fd_);
+        child_pid_ = -1;
+        alive_ = false;
+        ready_ = false;
+        ready_cv_.notify_all();
+    }
+    slot_pool_cv_.notify_all();
+#endif
 }
 
 bool BasaltEngine::write_all(const void* data, size_t len) {
     const char* p = static_cast<const char*>(data);
     size_t sent = 0;
     while (sent < len) {
+#ifdef _WIN32
+        DWORD written = 0;
+        if (stdin_handle_ == nullptr ||
+            !WriteFile(static_cast<HANDLE>(stdin_handle_), p + sent, static_cast<DWORD>(len - sent), &written, nullptr) ||
+            written == 0) {
+            return false;
+        }
+        sent += static_cast<size_t>(written);
+#else
         ssize_t n = ::write(stdin_fd_, p + sent, len - sent);
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -237,13 +429,18 @@ bool BasaltEngine::write_all(const void* data, size_t len) {
         }
         if (n == 0) return false;
         sent += static_cast<size_t>(n);
+#endif
     }
     return true;
 }
 
 bool BasaltEngine::write_line(std::string_view line) {
     std::lock_guard<std::mutex> lk(write_mu_);
+#ifdef _WIN32
+    if (stdin_handle_ == nullptr) return false;
+#else
     if (stdin_fd_ < 0) return false;
+#endif
     return write_all(line.data(), line.size());
 }
 
@@ -291,6 +488,15 @@ void BasaltEngine::reader_loop() {
     std::string buf;
     char chunk[8192];
     for (;;) {
+#ifdef _WIN32
+        DWORD got = 0;
+        if (stdout_handle_ == nullptr ||
+            !ReadFile(static_cast<HANDLE>(stdout_handle_), chunk, static_cast<DWORD>(sizeof(chunk)), &got, nullptr) ||
+            got == 0) {
+            break;
+        }
+        buf.append(chunk, static_cast<size_t>(got));
+#else
         ssize_t n = ::read(stdout_fd_, chunk, sizeof(chunk));
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -298,6 +504,7 @@ void BasaltEngine::reader_loop() {
         }
         if (n == 0) break;
         buf.append(chunk, static_cast<size_t>(n));
+#endif
         for (;;) {
             size_t nl = buf.find('\n');
             if (nl == std::string::npos) break;
@@ -569,15 +776,26 @@ GenerationResult BasaltEngine::generate(
     std::shared_ptr<PendingSlot> slot;
     std::unique_lock<std::mutex> solo_lock;
 
-    const bool use_batch = options_.parallel_slots > 1;
+    const bool use_batch = options().parallel_slots > 1;
     if (use_batch) {
         std::unique_lock<std::mutex> plk(slot_pool_mu_);
         slot_pool_cv_.wait(plk, [&] {
+            {
+                std::lock_guard<std::mutex> slk(state_mu_);
+                if (!alive_ || stopping_) return true;
+            }
             for (const auto& s : batch_slots_) {
                 if (!s->active) return true;
             }
             return false;
         });
+        {
+            std::lock_guard<std::mutex> slk(state_mu_);
+            if (!alive_ || stopping_) {
+                err_res.error = "Basalt engine stopped while waiting for batch slot";
+                return err_res;
+            }
+        }
         for (const auto& s : batch_slots_) {
             if (!s->active) {
                 s->active = true;
@@ -590,6 +808,10 @@ GenerationResult BasaltEngine::generate(
                 slot = s;
                 break;
             }
+        }
+        if (!slot) {
+            err_res.error = "No batch slot available";
+            return err_res;
         }
     } else {
         solo_lock = std::unique_lock<std::mutex>(solo_mu_);
@@ -697,7 +919,12 @@ GenerationResult BasaltEngine::generate(
         }
         {
             std::lock_guard<std::mutex> wlk(write_mu_);
-            if (stdin_fd_ < 0 || !write_all(wire_cmd.data(), wire_cmd.size()) ||
+#ifdef _WIN32
+            const bool pipe_closed = (stdin_handle_ == nullptr);
+#else
+            const bool pipe_closed = (stdin_fd_ < 0);
+#endif
+            if (pipe_closed || !write_all(wire_cmd.data(), wire_cmd.size()) ||
                 (!wire_payload.empty() && !write_all(wire_payload.data(), wire_payload.size()))) {
                 {
                     std::lock_guard<std::mutex> lk(state_mu_);
@@ -829,7 +1056,12 @@ int64_t BasaltEngine::count_tokens(std::string_view prompt, std::string* error) 
     std::string header = "PROMPT " + std::to_string(prompt.size()) + "\n";
     {
         std::lock_guard<std::mutex> wlk(write_mu_);
-        if (stdin_fd_ < 0 || !write_all(header.data(), header.size()) ||
+#ifdef _WIN32
+        const bool pipe_closed = (stdin_handle_ == nullptr);
+#else
+        const bool pipe_closed = (stdin_fd_ < 0);
+#endif
+        if (pipe_closed || !write_all(header.data(), header.size()) ||
             !write_all(prompt.data(), prompt.size())) {
             prompt_rpc_waiting_ = false;
             prompt_rpc_cv_.notify_one();

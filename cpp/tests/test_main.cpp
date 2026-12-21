@@ -1,20 +1,29 @@
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <netinet/in.h>
 #include <sstream>
 #include <string>
-#include <sys/socket.h>
-#include <unistd.h>
 #include <vector>
 
 #include "qwen4/basalt_engine.hpp"
 #include "qwen4/basalt_pack.hpp"
 #include "qwen4/http_server.hpp"
 #include "qwen4/json.hpp"
+#include "qwen4/model_downloader.hpp"
 #include "qwen4/presets.hpp"
 #include "qwen4/qwen4_protocol.hpp"
 #include "qwen4/sha256.hpp"
@@ -121,42 +130,68 @@ HttpResp http_call(int port,
                    const std::string& method,
                    const std::string& path,
                    const std::string& body = "",
-                   const std::string& api_key = "") {
+                   const std::string& api_key = "",
+                   const std::string& content_type = "application/json",
+                   const std::string& origin = "") {
     HttpResp r;
+#ifdef _WIN32
+    static struct WsaOnce {
+        WsaOnce() {
+            WSADATA w{};
+            WSAStartup(MAKEWORD(2, 2), &w);
+        }
+    } wsa;
+    SOCKET fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == INVALID_SOCKET) return r;
+    auto close_it = [&] { ::closesocket(fd); };
+#else
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return r;
+    auto close_it = [&] { ::close(fd); };
+#endif
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(static_cast<uint16_t>(port));
     ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
     if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        ::close(fd);
+        close_it();
         return r;
     }
 
     std::ostringstream req;
     req << method << " " << path << " HTTP/1.1\r\n"
         << "Host: 127.0.0.1:" << port << "\r\n"
-        << "Content-Type: application/json\r\n"
+        << "Content-Type: " << content_type << "\r\n"
         << "anthropic-version: 2023-06-01\r\n"
         << "Content-Length: " << body.size() << "\r\n"
         << "Connection: close\r\n";
     if (!api_key.empty()) {
         req << "x-api-key: " << api_key << "\r\n";
     }
+    if (!origin.empty()) {
+        req << "Origin: " << origin << "\r\n";
+    }
     req << "\r\n" << body;
     std::string wire = req.str();
+#ifdef _WIN32
+    ::send(fd, wire.data(), static_cast<int>(wire.size()), 0);
+#else
     ::send(fd, wire.data(), wire.size(), 0);
+#endif
 
     std::string raw;
     char buf[4096];
     for (;;) {
+#ifdef _WIN32
+        int n = ::recv(fd, buf, static_cast<int>(sizeof(buf)), 0);
+#else
         ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+#endif
         if (n <= 0) break;
         raw.append(buf, static_cast<size_t>(n));
     }
-    ::close(fd);
+    close_it();
 
     auto hdr_end = raw.find("\r\n\r\n");
     if (hdr_end == std::string::npos) return r;
@@ -215,6 +250,33 @@ void test_presets_and_validation() {
     auto p = qwen4::select_preset("auto", l4);
     CHECK(p.name == "l4-24g", "auto-select l4-24g");
 
+    qwen4::HardwareInfo rtx4060ti{"NVIDIA GeForce RTX 4060 Ti", 16380, 32768, 1};
+    auto p4060 = qwen4::select_preset("auto", rtx4060ti);
+    CHECK(p4060.name == "rtx4060ti-16g", "auto-select rtx4060ti-16g, got: " + p4060.name);
+    CHECK(p4060.kv_mode == "q4_0", "rtx4060ti-16g uses q4_0 KV");
+
+    qwen4::DownloadRequest ms_req;
+    ms_req.source = qwen4::DownloadSource::ModelScope;
+    ms_req.repo = "owner/Qwen4-35B-A3B-Q4_K_M";
+    ms_req.filename = "Qwen4-35B-A3B-Q4_K_M.basalt";
+    CHECK(qwen4::parse_download_source("modelscope") == qwen4::DownloadSource::ModelScope, "parse modelscope");
+    CHECK(!qwen4::parse_download_source("ftp").has_value(), "reject unknown download source");
+    CHECK(qwen4::ModelDownloader::resolve_url(ms_req) ==
+              "https://modelscope.cn/models/owner/Qwen4-35B-A3B-Q4_K_M/resolve/master/Qwen4-35B-A3B-Q4_K_M.basalt",
+          "ModelScope resolve_url");
+
+    qwen4::DownloadRequest hfm_req = ms_req;
+    hfm_req.source = qwen4::DownloadSource::HfMirror;
+    CHECK(qwen4::ModelDownloader::resolve_url(hfm_req) ==
+              "https://hf-mirror.com/owner/Qwen4-35B-A3B-Q4_K_M/resolve/main/Qwen4-35B-A3B-Q4_K_M.basalt",
+          "hf-mirror resolve_url");
+
+    qwen4::DownloadRequest url_req;
+    url_req.source = qwen4::DownloadSource::DirectUrl;
+    url_req.direct_url = "https://example.com/model.basalt";
+    CHECK(qwen4::ModelDownloader::resolve_url(url_req) == "https://example.com/model.basalt",
+          "direct URL resolve_url");
+
     qwen4::EngineLaunchOptions opts;
     opts.parallel_slots = 4;
     opts.kv_mode = "k8v4";
@@ -229,10 +291,13 @@ void test_presets_and_validation() {
     opts.kv_mode = "int8";
     auto args = qwen4::build_basalt_serve_args(opts, p, false);
     bool has_batch = false;
+    bool has_spec0 = false;
     for (size_t i = 0; i + 1 < args.size(); ++i) {
         if (args[i] == "--batch" && args[i + 1] == "4") has_batch = true;
+        if (args[i] == "--spec" && args[i + 1] == "0") has_spec0 = true;
     }
     CHECK(has_batch, "parallel=4 emits --batch 4 with --kv int8");
+    CHECK(has_spec0, "parallel=4 defaults to --spec 0 for DFlash2 packs");
     std::cout << "[PASS] test_presets_and_validation\n";
 }
 
@@ -336,8 +401,19 @@ void test_end_to_end_upstream_anthropic_node() {
     CHECK(r_sse.status == 200, "SSE streaming 200");
     CHECK(r_sse.body.find("event: message_start") != std::string::npos, "SSE has message_start");
     CHECK(r_sse.body.find("thinking_delta") != std::string::npos, "SSE has thinking_delta");
+    CHECK(r_sse.body.find("signature_delta") != std::string::npos, "SSE has signature_delta for thinking");
+    CHECK(r_sse.body.find("cache_creation_input_tokens") != std::string::npos, "SSE has cache_creation_input_tokens");
     CHECK(r_sse.body.find("text_delta") != std::string::npos, "SSE has text_delta");
     CHECK(r_sse.body.find("event: message_stop") != std::string::npos, "SSE has message_stop");
+
+    // Serve mode defaults to enable_webui=false: control/UI routes must return 404.
+    CHECK(http_call(port, "GET", "/").status == 404, "serve mode disables GET /");
+    CHECK(http_call(port, "GET", "/api/ui/state", "", "sk-upstream-secret").status == 404,
+          "serve mode disables /api/ui/state");
+    CHECK(http_call(port, "POST", "/api/engine/stop", "{}", "sk-upstream-secret").status == 404,
+          "serve mode disables /api/engine/stop");
+    CHECK(http_call(port, "POST", "/api/download/start", "{}", "sk-upstream-secret").status == 404,
+          "serve mode disables /api/download/start");
 
     auto r_cnt = http_call(port, "POST", "/v1/messages/count_tokens",
                            R"({"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"hello world"}]})",
@@ -346,6 +422,53 @@ void test_end_to_end_upstream_anthropic_node() {
     CHECK(qwen4::parse_json(r_cnt.body).at("input_tokens").as_int() > 0, "input_tokens > 0");
 
     srv.stop();
+
+    // UI mode: verify auth enforcement, CSRF/Origin/Content-Type gates, path jail, and SSRF blocks.
+    qwen4::GatewayServerConfig ui_cfg = cfg;
+    ui_cfg.enable_webui = true;
+    ui_cfg.models_dir = tmp_dir.string();
+    qwen4::HttpServer ui_srv(ui_cfg, eng);
+    CHECK(ui_srv.start(&err), "ui server start: " + err);
+    const int ui_port = ui_srv.bound_port();
+
+    CHECK(http_call(ui_port, "GET", "/").status == 200, "ui mode GET / returns 200");
+    CHECK(http_call(ui_port, "GET", "/api/ui/state").status == 401, "ui mode requires auth on /api/ui/state");
+    CHECK(http_call(ui_port, "POST", "/api/engine/stop", "{}").status == 401, "ui mode requires auth on /api/engine/stop");
+
+    auto r_state = http_call(ui_port, "GET", "/api/ui/state", "", "sk-upstream-secret");
+    CHECK(r_state.status == 200, "authenticated /api/ui/state returns 200");
+    auto stj = qwen4::parse_json(r_state.body);
+    CHECK(stj.at("engine_state").as_string() == "ready", "UI state reports engine_state == ready");
+    CHECK(stj.at("model_exists").as_bool(), "UI state reports model_exists == true");
+    CHECK(stj.find("api_key_hint") == nullptr, "UI state never leaks api_key_hint");
+    CHECK(stj.at("download").at("state").as_string() == "idle", "UI state reports downloader idle");
+
+    CHECK(http_call(ui_port, "POST", "/api/download/start",
+                    R"({"source":"url","direct_url":"https://example.com/a.basalt","dest_path":"../escape.basalt"})",
+                    "sk-upstream-secret").status == 400,
+          "download rejects path traversal");
+    CHECK(http_call(ui_port, "POST", "/api/download/start",
+                    R"({"source":"url","direct_url":"https://example.com/a.bat","dest_path":"evil.bat"})",
+                    "sk-upstream-secret").status == 400,
+          "download rejects non-.basalt destination");
+    CHECK(http_call(ui_port, "POST", "/api/download/start",
+                    R"({"source":"url","direct_url":"https://127.0.0.1/a.basalt","dest_path":"a.basalt"})",
+                    "sk-upstream-secret").status == 400,
+          "download rejects loopback SSRF URL");
+    CHECK(http_call(ui_port, "POST", "/api/download/start",
+                    R"({"source":"url","direct_url":"https://example.com/a.basalt","dest_path":"a.basalt","token":"x\r\nEvil: 1"})",
+                    "sk-upstream-secret").status == 400,
+          "download rejects CRLF in token");
+    CHECK(http_call(ui_port, "POST", "/api/download/start",
+                    R"({"source":"url","direct_url":"https://example.com/a.basalt","dest_path":"a.basalt"})",
+                    "sk-upstream-secret", "text/plain").status == 415,
+          "control POST rejects non-JSON Content-Type");
+    CHECK(http_call(ui_port, "POST", "/api/download/start",
+                    R"({"source":"url","direct_url":"https://example.com/a.basalt","dest_path":"a.basalt"})",
+                    "sk-upstream-secret", "application/json", "https://evil.example").status == 403,
+          "control POST rejects cross-origin Origin header");
+
+    ui_srv.stop();
     eng->stop();
     std::filesystem::remove_all(tmp_dir);
     std::cout << "[PASS] test_end_to_end_upstream_anthropic_node\n";

@@ -8,6 +8,14 @@
 #include <string>
 #include <thread>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#endif
+
 #include "qwen4/basalt_engine.hpp"
 #include "qwen4/basalt_pack.hpp"
 #include "qwen4/http_server.hpp"
@@ -52,19 +60,22 @@ void seed_expert_profile(const std::filesystem::path& target,
 
 void print_usage() {
     std::cout
-        << "qwen4-gateway (Pure C++20 Zero-Python Upstream Anthropic Node for Basalt-Ada)\n\n"
+        << "qwen4-gateway (Pure C++20 Zero-Python Upstream Anthropic Node & WebUI for Basalt-Ada)\n\n"
         << "Usage:\n"
-        << "  qwen4-gateway serve [options]         Start C++20 Anthropic server driving bin/basalt --serve\n"
+        << "  qwen4-gateway serve [options]         Start C++20 Anthropic server + WebUI driving bin/basalt --serve\n"
+        << "  qwen4-gateway ui [options]            Start WebUI control panel (allows downloading model before launch)\n"
         << "    --host <addr>                       Bind host (default 0.0.0.0)\n"
         << "    --port <port>                       Bind port (default BASALT_PORT or 18080)\n"
         << "    --model <path.basalt>               Path to .basalt v2 pack\n"
         << "    --basalt-bin <path>                 Path to C++/CUDA basalt binary\n"
-        << "    --preset <name>                     auto|l4-24g|rtx4090-24g|rtx4080-16g|rtx4070-12g|l40s-48g\n"
+        << "    --preset <name>                     auto|l4-24g|rtx4090-24g|rtx4080-16g|rtx4060ti-16g|rtx4070-12g|l40s-48g\n"
         << "    --parallel <1..8>                   Concurrent batch slots (requires --kv int8 when >1)\n"
-        << "    --kv <k8v4|int8|fp16|q4_0>          KV cache precision\n"
+        << "    --kv <q4_0|k8v4|int8|fp16>          KV cache precision\n"
         << "    --max-context <tokens>              Max context length\n"
         << "    --api-key <key>                     Single upstream API key\n"
-        << "    --api-key-file <path>               Read single upstream API key from 0600 file\n\n"
+        << "    --api-key-file <path>               Read single upstream API key from 0600 file\n"
+        << "    --allow-no-model                    Start WebUI even if model file is not yet downloaded\n"
+        << "    --open-browser                      Open WebUI in default browser on startup\n\n"
         << "  qwen4-gateway inspect-pack <path>     Verify BASALTMF v2 header and SHA-256 metadata\n"
         << "  qwen4-gateway render-args [--preset <name>] [--model <path>] [--parallel <N>] [--kv <mode>]\n";
 }
@@ -127,17 +138,56 @@ int cmd_render_args(int argc, char** argv) {
     }
 }
 
-int cmd_serve(int argc, char** argv) {
+std::filesystem::path apply_portable_desktop_defaults(qwen4::EngineLaunchOptions& opts,
+                                                      const char* argv0,
+                                                      bool ui_mode) {
+    std::error_code ec;
+    std::filesystem::path exe_dir = std::filesystem::path(argv0 ? argv0 : "").parent_path();
+    if (exe_dir.empty()) exe_dir = std::filesystem::current_path(ec);
+    if (!std::filesystem::is_regular_file(opts.basalt_bin, ec)) {
+#ifdef _WIN32
+        auto local_bin = exe_dir / "basalt.exe";
+#else
+        auto local_bin = exe_dir / "basalt";
+#endif
+        if (std::filesystem::is_regular_file(local_bin, ec)) {
+            opts.basalt_bin = local_bin.string();
+        }
+    }
+#ifdef _WIN32
+    const bool use_portable_paths = true;
+#else
+    const bool use_portable_paths = ui_mode;
+#endif
+    if (use_portable_paths && !std::filesystem::is_regular_file(opts.model_path, ec)) {
+        opts.model_path = (exe_dir / "models" / "Qwen4-35B-A3B-Q4_K_M.basalt").string();
+    }
+    if (use_portable_paths && opts.conversation_cache_dir == "/data/conversations") {
+        opts.conversation_cache_dir = (exe_dir / "data" / "conversations").string();
+    }
+    if (use_portable_paths && opts.expert_profile_path == "/data/profiles/qwen4exp-40x256.prof") {
+        opts.expert_profile_path = (exe_dir / "profiles" / "qwen4exp-40x256.prof").string();
+    }
+    return exe_dir;
+}
+
+int cmd_serve(int argc, char** argv, bool ui_mode = false) {
     try {
         auto opts = qwen4::launch_options_from_env();
         qwen4::GatewayServerConfig srv_cfg;
-        srv_cfg.host = env_or("BASALT_HOST", "0.0.0.0");
+        srv_cfg.host = env_or("BASALT_HOST", ui_mode ? "127.0.0.1" : "0.0.0.0");
         srv_cfg.port = std::stoi(env_or("BASALT_PORT", "18080"));
         srv_cfg.default_reasoning_effort = opts.default_reasoning_effort;
         srv_cfg.model_alias = opts.model_alias;
         srv_cfg.api_key = env_or("BASALT_API_KEY", "");
+        srv_cfg.enable_webui = ui_mode;
 
         std::string api_key_file = env_or("BASALT_API_KEY_FILE", "");
+        bool allow_no_model = ui_mode;
+        bool open_browser = ui_mode;
+
+        std::error_code ec;
+        std::filesystem::path exe_dir = apply_portable_desktop_defaults(opts, argv[0], ui_mode);
 
         for (int i = 2; i < argc; ++i) {
             std::string a = argv[i];
@@ -155,6 +205,15 @@ int cmd_serve(int argc, char** argv) {
             else if (a == "--max-context") opts.max_context = std::stoll(next());
             else if (a == "--api-key") srv_cfg.api_key = next();
             else if (a == "--api-key-file") api_key_file = next();
+            else if (a == "--allow-no-model") allow_no_model = true;
+            else if (a == "--enable-webui") srv_cfg.enable_webui = true;
+            else if (a == "--open-browser") open_browser = true;
+            else if (a == "--no-browser") open_browser = false;
+        }
+
+        if (srv_cfg.models_dir.empty()) {
+            std::filesystem::path mp(opts.model_path);
+            srv_cfg.models_dir = mp.has_parent_path() ? mp.parent_path().string() : (exe_dir / "models").string();
         }
 
         if (srv_cfg.api_key.empty() && !api_key_file.empty()) {
@@ -163,6 +222,7 @@ int cmd_serve(int argc, char** argv) {
 
         if (!opts.expert_profile_path.empty()) {
             seed_expert_profile(opts.expert_profile_path);
+            seed_expert_profile(opts.expert_profile_path, exe_dir / "profiles" / "qwen4exp-40x256.prof");
         }
 
         auto hw = qwen4::detect_hardware();
@@ -176,13 +236,28 @@ int cmd_serve(int argc, char** argv) {
 
         std::string err;
         auto engine = std::make_shared<qwen4::BasaltEngine>(opts, preset);
-        std::cerr << "[qwen4-gateway] starting C++/CUDA basalt engine (" << opts.basalt_bin << ")...\n";
-        if (!engine->start(&err)) {
-            std::cerr << "[qwen4-gateway] ERROR: failed to start basalt engine: " << err << "\n";
+        bool model_present = std::filesystem::is_regular_file(opts.model_path, ec);
+        if (model_present) {
+            std::cerr << "[qwen4-gateway] starting C++/CUDA basalt engine (" << opts.basalt_bin << ")...\n";
+            if (!engine->start(&err)) {
+                if (!allow_no_model) {
+                    std::cerr << "[qwen4-gateway] ERROR: failed to start basalt engine: " << err << "\n";
+                    return 1;
+                }
+                std::cerr << "[qwen4-gateway] WARN: engine did not auto-start (" << err
+                          << "); WebUI stays available for configuration.\n";
+            } else {
+                std::cerr << "[qwen4-gateway] basalt engine READY (ctx=" << engine->stats().max_context
+                          << ", parallel=" << opts.parallel_slots << ")\n";
+            }
+        } else if (!allow_no_model) {
+            std::cerr << "[qwen4-gateway] ERROR: model file not found: " << opts.model_path
+                      << " (use `qwen4-gateway ui` to download from ModelScope via WebUI)\n";
             return 1;
+        } else {
+            std::cerr << "[qwen4-gateway] model not found yet (" << opts.model_path
+                      << "); open WebUI to download from ModelScope and start the engine.\n";
         }
-        std::cerr << "[qwen4-gateway] basalt engine READY (ctx=" << engine->stats().max_context
-                  << ", parallel=" << opts.parallel_slots << ")\n";
 
         qwen4::HttpServer server(srv_cfg, engine);
         if (!server.start(&err)) {
@@ -191,8 +266,17 @@ int cmd_serve(int argc, char** argv) {
             return 1;
         }
 
-        std::cerr << "[qwen4-gateway] Anthropic C++20 upstream listening on http://" << srv_cfg.host
-                  << ":" << server.bound_port() << " (POST /v1/messages, zero Python)\n";
+        std::string ui_host = (srv_cfg.host == "0.0.0.0" || srv_cfg.host == "*") ? "127.0.0.1" : srv_cfg.host;
+        std::string ui_url = "http://" + ui_host + ":" + std::to_string(server.bound_port());
+        std::cerr << "[qwen4-gateway] Anthropic C++20 upstream + WebUI listening on " << ui_url
+                  << " (GET / WebUI, POST /v1/messages, zero Python)\n";
+#ifdef _WIN32
+        if (open_browser) {
+            ShellExecuteA(nullptr, "open", ui_url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+#else
+        (void) open_browser;
+#endif
 
         std::signal(SIGINT, on_signal);
         std::signal(SIGTERM, on_signal);
@@ -210,15 +294,24 @@ int cmd_serve(int argc, char** argv) {
     }
 }
 
+int cmd_ui(int argc, char** argv) {
+    return cmd_serve(argc, argv, true);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc < 2) {
+#ifdef _WIN32
+        return cmd_ui(argc, argv);
+#else
         print_usage();
         return 2;
+#endif
     }
     std::string cmd = argv[1];
-    if (cmd == "serve") return cmd_serve(argc, argv);
+    if (cmd == "serve") return cmd_serve(argc, argv, false);
+    if (cmd == "ui") return cmd_ui(argc, argv);
     if (cmd == "inspect-pack") return cmd_inspect_pack(argc, argv);
     if (cmd == "render-args") return cmd_render_args(argc, argv);
     if (cmd == "-h" || cmd == "--help" || cmd == "help") {

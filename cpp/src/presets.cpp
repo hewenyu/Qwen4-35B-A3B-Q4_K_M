@@ -10,6 +10,13 @@
 #include <sstream>
 #include <stdexcept>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace qwen4 {
 
 namespace {
@@ -18,8 +25,8 @@ std::vector<HardwarePreset>& mutable_registry() {
     static std::vector<HardwarePreset> reg = {
         HardwarePreset{
             "l4-24g",
-            "NVIDIA L4 24GB (Colab / Cloud Ada sm_89, 100% VRAM experts, 256K k8v4, DFlash2)",
-            262144, "k8v4", 8, 0.0, 600, 2048, 16384, "dynamic"
+            "NVIDIA L4 24GB (Colab / Cloud Ada sm_89, 100% VRAM experts, 256K q4_0, DFlash2)",
+            262144, "q4_0", 8, 0.0, 600, 2048, 16384, "dynamic"
         },
         HardwarePreset{
             "rtx4090-24g",
@@ -28,8 +35,13 @@ std::vector<HardwarePreset>& mutable_registry() {
         },
         HardwarePreset{
             "rtx4080-16g",
-            "NVIDIA RTX 4080 / 4060 Ti 16GB (~64% VRAM experts + pinned RAM, 256K k8v4)",
+            "NVIDIA RTX 4080 16GB (~64% VRAM experts + pinned RAM, 256K k8v4, DFlash2)",
             262144, "k8v4", 8, 0.0, 600, 2048, 16384, "dynamic"
+        },
+        HardwarePreset{
+            "rtx4060ti-16g",
+            "NVIDIA RTX 4060 Ti 16GB (~66% VRAM experts + pinned RAM, 256K q4_0, DFlash2)",
+            262144, "q4_0", 8, 0.0, 512, 2048, 16384, "dynamic"
         },
         HardwarePreset{
             "rtx4070-12g",
@@ -89,6 +101,14 @@ bool env_bool(const char* name, bool fallback) {
 }
 
 int64_t read_system_ram_mib() {
+#ifdef _WIN32
+    MEMORYSTATUSEX st{};
+    st.dwLength = sizeof(st);
+    if (GlobalMemoryStatusEx(&st)) {
+        return static_cast<int64_t>(st.ullTotalPhys / (1024ull * 1024ull));
+    }
+    return 0;
+#else
     std::ifstream meminfo("/proc/meminfo");
     std::string line;
     while (std::getline(meminfo, line)) {
@@ -99,6 +119,7 @@ int64_t read_system_ram_mib() {
         }
     }
     return 0;
+#endif
 }
 
 }  // namespace
@@ -119,14 +140,22 @@ void register_preset(HardwarePreset preset) {
 }
 
 std::optional<HardwareInfo> detect_hardware() {
+#ifdef _WIN32
+    FILE* pipe = _popen("nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>NUL", "r");
+#else
     FILE* pipe = popen("nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>/dev/null", "r");
+#endif
     if (!pipe) return std::nullopt;
     std::string output;
     char buf[512];
     while (std::fgets(buf, sizeof(buf), pipe) != nullptr) {
         output.append(buf);
     }
+#ifdef _WIN32
+    int rc = _pclose(pipe);
+#else
     int rc = pclose(pipe);
+#endif
     if (rc != 0 || output.empty()) return std::nullopt;
 
     std::istringstream iss(output);
@@ -176,6 +205,9 @@ HardwarePreset select_preset(std::string_view preset_name, const std::optional<H
     }
     if (gpu.find("l4") != std::string::npos || hardware->vram_mib >= 22000) {
         return find_named("l4-24g");
+    }
+    if (gpu.find("4060") != std::string::npos && hardware->vram_mib >= 14500) {
+        return find_named("rtx4060ti-16g");
     }
     if (hardware->vram_mib >= 14500) {
         return find_named("rtx4080-16g");
@@ -229,7 +261,7 @@ std::vector<std::string> build_basalt_serve_args(const EngineLaunchOptions& opti
     }
 
     const int64_t max_ctx = options.max_context.value_or(preset.max_context);
-    const int spec = options.spec_window.value_or(preset.spec_window);
+    const int spec = options.spec_window.value_or(options.parallel_slots > 1 ? 0 : preset.spec_window);
     const double prefill_cpu = options.prefill_cpu_share.value_or(preset.prefill_cpu_share);
     const int64_t vram_res = options.vram_reserve_mib.value_or(preset.vram_reserve_mib);
     const int64_t conv_ram = options.conversation_cache_mib.value_or(preset.conversation_cache_mib);

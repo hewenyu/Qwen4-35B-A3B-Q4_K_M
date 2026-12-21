@@ -14,6 +14,7 @@ add_library(qwen4_core STATIC
     cpp/src/presets.cpp
     cpp/src/qwen4_protocol.cpp
     cpp/src/basalt_engine.cpp
+    cpp/src/model_downloader.cpp
     cpp/src/http_server.cpp
     engine/src/program/tokenizer/bpe.cpp
     engine/src/program/tokenizer/pretok_qwen35.cpp
@@ -25,12 +26,19 @@ target_include_directories(qwen4_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/engine/include
 )
 
-target_link_libraries(qwen4_core PUBLIC Threads::Threads)
+if(WIN32)
+    target_compile_definitions(qwen4_core PRIVATE _CRT_SECURE_NO_WARNINGS)
+    target_compile_definitions(qwen4_core PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(qwen4_core PUBLIC Threads::Threads ws2_32 winhttp bcrypt shell32)
+else()
+    target_link_libraries(qwen4_core PUBLIC Threads::Threads)
+endif()
 
-target_compile_options(qwen4_core PRIVATE
-    -Wall -Wextra -Wpedantic
-    $<$<CONFIG:Release>:-O3>
-)
+if(MSVC)
+    target_compile_options(qwen4_core PRIVATE /W3 /utf-8 $<$<CONFIG:Release>:/O2>)
+else()
+    target_compile_options(qwen4_core PRIVATE -Wall -Wextra -Wpedantic $<$<CONFIG:Release>:-O3>)
+endif()
 
 add_executable(qwen4-gateway cpp/src/main.cpp)
 target_link_libraries(qwen4-gateway PRIVATE qwen4_core)
@@ -40,7 +48,11 @@ if(QWEN4_BUILD_TESTS)
     enable_testing()
 
     add_executable(qwen4-mock-basalt cpp/tests/mock_basalt.cpp)
-    target_compile_options(qwen4-mock-basalt PRIVATE -Wall -Wextra)
+    if(MSVC)
+        target_compile_options(qwen4-mock-basalt PRIVATE /W3 /utf-8)
+    else()
+        target_compile_options(qwen4-mock-basalt PRIVATE -Wall -Wextra)
+    endif()
 
     add_executable(qwen4-tests cpp/tests/test_main.cpp)
     target_link_libraries(qwen4-tests PRIVATE qwen4_core)

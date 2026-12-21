@@ -6,6 +6,14 @@
 #include <stdexcept>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <bcrypt.h>
+#endif
+
 namespace qwen4 {
 
 namespace {
@@ -26,11 +34,17 @@ inline uint32_t rotr(uint32_t x, uint32_t n) {
 }
 
 void fill_random_bytes(uint8_t* dst, size_t len) {
+#ifdef _WIN32
+    if (BCryptGenRandom(nullptr, dst, static_cast<ULONG>(len), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0) {
+        return;
+    }
+#else
     std::ifstream urandom("/dev/urandom", std::ios::binary);
     if (urandom.is_open()) {
         urandom.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(len));
         if (static_cast<size_t>(urandom.gcount()) == len) return;
     }
+#endif
     std::random_device rd;
     for (size_t i = 0; i < len; ++i) {
         dst[i] = static_cast<uint8_t>(rd() & 0xFFu);

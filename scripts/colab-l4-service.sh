@@ -29,6 +29,7 @@ BASALT_MAX_CONTEXT="${BASALT_MAX_CONTEXT:-262144}"
 BASALT_PARALLEL="${BASALT_PARALLEL:-1}"
 BASALT_KV="${BASALT_KV:-}"
 BASALT_REASONING_EFFORT="${BASALT_REASONING_EFFORT:-}"
+BASALT_ROUTE_TOPK="${BASALT_ROUTE_TOPK:-}"
 BASALT_PACK_URL="${BASALT_PACK_URL:-}"
 CF_TUNNEL_TOKEN="${CF_TUNNEL_TOKEN:-}"
 CF_PUBLIC_URL="${CF_PUBLIC_URL:-}"
@@ -95,14 +96,17 @@ ensure_colab_session() {
     require_tool "${COLAB_BIN}"
 
     if colab_cmd status -s "${session}" >/dev/null 2>&1; then
-        if printf 'print("SESSION_OK")\n' | colab_cmd exec -s "${session}" --timeout 45 2>/dev/null | grep -q "SESSION_OK"; then
+        local probe_out=""
+        probe_out="$(printf 'print("SESSION_OK")\n' | colab_cmd exec -s "${session}" --timeout 45 2>/dev/null || true)"
+        if [[ "${probe_out}" == *"SESSION_OK"* ]]; then
             echo "[colab-cpp] Reusing live Colab L4 session '${session}'"
             return
         fi
         echo "[colab-cpp] Kernel stale; restarting kernel on '${session}'..."
         colab_cmd restart-kernel -s "${session}" >/dev/null 2>&1 || true
         sleep 3
-        if printf 'print("SESSION_OK")\n' | colab_cmd exec -s "${session}" --timeout 45 2>/dev/null | grep -q "SESSION_OK"; then
+        probe_out="$(printf 'print("SESSION_OK")\n' | colab_cmd exec -s "${session}" --timeout 45 2>/dev/null || true)"
+        if [[ "${probe_out}" == *"SESSION_OK"* ]]; then
             return
         fi
         colab_cmd stop -s "${session}" >/dev/null 2>&1 || true
@@ -132,8 +136,10 @@ ensure_drive_mounted() {
     if [[ "${want_drive}" != "true" ]]; then
         return
     fi
-    if printf 'import os; print("DRIVE_OK" if os.path.isdir("%s/MyDrive") else "DRIVE_NO")\n' "${COLAB_DRIVE_MOUNTPOINT}" \
-        | colab_cmd exec -s "${session}" --timeout 30 2>/dev/null | grep -q "DRIVE_OK"; then
+    local drive_out=""
+    drive_out="$(printf 'import os; print("DRIVE_OK" if os.path.isdir("%s/MyDrive") else "DRIVE_NO")\n' "${COLAB_DRIVE_MOUNTPOINT}" \
+        | colab_cmd exec -s "${session}" --timeout 30 2>/dev/null || true)"
+    if [[ "${drive_out}" == *"DRIVE_OK"* ]]; then
         echo "[colab-cpp] Google Drive already mounted on '${session}'"
         return
     fi
@@ -142,8 +148,9 @@ ensure_drive_mounted() {
     while [[ "${d_attempt}" -le 3 ]]; do
         if colab_cmd drivemount -s "${session}" "${COLAB_DRIVE_MOUNTPOINT}"; then
             sleep 2
-            if printf 'import os; print("DRIVE_OK" if os.path.isdir("%s/MyDrive") else "DRIVE_NO")\n' "${COLAB_DRIVE_MOUNTPOINT}" \
-                | colab_cmd exec -s "${session}" --timeout 30 2>/dev/null | grep -q "DRIVE_OK"; then
+            drive_out="$(printf 'import os; print("DRIVE_OK" if os.path.isdir("%s/MyDrive") else "DRIVE_NO")\n' "${COLAB_DRIVE_MOUNTPOINT}" \
+                | colab_cmd exec -s "${session}" --timeout 30 2>/dev/null || true)"
+            if [[ "${drive_out}" == *"DRIVE_OK"* ]]; then
                 return
             fi
         fi
@@ -168,7 +175,7 @@ deploy_cpp_node() {
     require_tool jq
 
     local gw_tar
-    gw_tar="$(mktemp "${TMPDIR:-/tmp}/qwen4-gw.XXXXXX.tar.gz")"
+    gw_tar="$(mktemp "${TMPDIR:-/tmp}/qwen4-gw.XXXXXX")"
     COPYFILE_DISABLE=1 tar -czf "${gw_tar}" -C "${REPO_ROOT}" CMakeLists.txt cpp engine/include engine/src/program/tokenizer
     colab_cmd upload -s "${session}" "${gw_tar}" /tmp/qwen4-gw.tar.gz
     rm -f "${gw_tar}"
@@ -176,14 +183,14 @@ deploy_cpp_node() {
     if [[ "${build_engine}" == "true" ]]; then
         echo "[colab-cpp] Uploading full vendored C++/CUDA engine/ source to '${session}'..."
         local eng_tar
-        eng_tar="$(mktemp "${TMPDIR:-/tmp}/qwen4-engine.XXXXXX.tar.gz")"
+        eng_tar="$(mktemp "${TMPDIR:-/tmp}/qwen4-engine.XXXXXX")"
         COPYFILE_DISABLE=1 tar -czf "${eng_tar}" -C "${REPO_ROOT}" engine
         colab_cmd upload -s "${session}" "${eng_tar}" /tmp/qwen4-engine.tar.gz
         rm -f "${eng_tar}"
     fi
 
     local vm_script
-    vm_script="$(mktemp "${TMPDIR:-/tmp}/qwen4-vm-boot.XXXXXX.sh")"
+    vm_script="$(mktemp "${TMPDIR:-/tmp}/qwen4-vm-boot.XXXXXX")"
     trap 'rm -f "${vm_script}"' RETURN
 
     cat > "${vm_script}" <<EOF
@@ -198,6 +205,7 @@ MAX_CONTEXT="${BASALT_MAX_CONTEXT}"
 PARALLEL="${parallel}"
 KV_MODE="${kv_mode}"
 REASONING_EFFORT="${BASALT_REASONING_EFFORT}"
+ROUTE_TOPK="${BASALT_ROUTE_TOPK}"
 PACK_URL="${BASALT_PACK_URL}"
 API_KEY="${api_key}"
 CF_TOKEN="${tunnel_token}"
@@ -237,6 +245,17 @@ if [[ ! -d /usr/local/cuda-13.5 || ! -x /opt/basalt/bin/basalt ]]; then
     ldconfig
 fi
 
+DRIVE_BIN="\${DRIVE_ROOT}/bin/basalt"
+if [[ "\${USE_DRIVE}" == "true" && -x "\${DRIVE_BIN}" && "\${BUILD_ENGINE}" != "true" ]]; then
+    mkdir -p /opt/basalt/bin
+    if [[ ! -x /opt/basalt/bin/basalt ]] || ! cmp -s "\${DRIVE_BIN}" /opt/basalt/bin/basalt; then
+        echo "[vm:\${SESSION_NAME}] Restoring optimized sm_89 basalt binary from Google Drive..."
+        cp -f "\${DRIVE_BIN}" /opt/basalt/bin/basalt.new
+        chmod +x /opt/basalt/bin/basalt.new
+        mv -f /opt/basalt/bin/basalt.new /opt/basalt/bin/basalt
+    fi
+fi
+
 # 1b. Optional full from-source CUDA sm_89 compilation of vendored engine/
 if [[ "\${BUILD_ENGINE}" == "true" && -f /tmp/qwen4-engine.tar.gz ]]; then
     echo "[vm:\${SESSION_NAME}] Compiling vendored C++/CUDA engine/ (sm_89, qwen4exp) from source..."
@@ -254,6 +273,10 @@ if [[ "\${BUILD_ENGINE}" == "true" && -f /tmp/qwen4-engine.tar.gz ]]; then
     cmake --build /tmp/qwen4-engine-build -j"\$(nproc)"
     cp -f /tmp/qwen4-engine-src/engine/bin/basalt /opt/basalt/bin/basalt
     strip --strip-unneeded /opt/basalt/bin/basalt || true
+    if [[ "\${USE_DRIVE}" == "true" && -d /content/drive/MyDrive ]]; then
+        mkdir -p "\${DRIVE_ROOT}/bin"
+        cp -f /opt/basalt/bin/basalt "\${DRIVE_BIN}.tmp" && mv -f "\${DRIVE_BIN}.tmp" "\${DRIVE_BIN}"
+    fi
     rm -rf /tmp/qwen4-engine-src /tmp/qwen4-engine-build /tmp/qwen4-engine.tar.gz
 fi
 
@@ -270,6 +293,7 @@ if [[ ! -x /opt/basalt/bin/qwen4-gateway || -f /tmp/qwen4-gw.tar.gz ]]; then
         /tmp/qwen4-src/cpp/src/presets.cpp \
         /tmp/qwen4-src/cpp/src/qwen4_protocol.cpp \
         /tmp/qwen4-src/cpp/src/basalt_engine.cpp \
+        /tmp/qwen4-src/cpp/src/model_downloader.cpp \
         /tmp/qwen4-src/cpp/src/http_server.cpp \
         /tmp/qwen4-src/cpp/src/main.cpp \
         /tmp/qwen4-src/engine/src/program/tokenizer/bpe.cpp \
@@ -336,9 +360,10 @@ chmod 600 "\${KEY_PATH}"
 
 REUSE_GW=0
 if [[ -f "\${GW_PID_FILE}" ]] && kill -0 "\$(cat "\${GW_PID_FILE}")" 2>/dev/null; then
-    if curl -fsS -m 5 "http://127.0.0.1:\${PORT}/health" 2>/dev/null | grep -q '"loaded":true'; then
+    HEALTH_BODY="\$(curl -fsS -m 5 "http://127.0.0.1:\${PORT}/health" 2>/dev/null || true)"
+    if [[ "\${HEALTH_BODY}" == *'"loaded":true'* && "\${HEALTH_BODY}" == *"\"parallel_slots\":\${PARALLEL}"* ]]; then
         REUSE_GW=1
-        echo "[vm:\${SESSION_NAME}] Reusing warm C++20 qwen4-gateway (PID \$(cat "\${GW_PID_FILE}"))."
+        echo "[vm:\${SESSION_NAME}] Reusing warm C++20 qwen4-gateway (PID \$(cat "\${GW_PID_FILE}"), parallel=\${PARALLEL})."
     fi
 fi
 
@@ -354,6 +379,9 @@ if [[ "\${REUSE_GW}" != "1" ]]; then
     export BASALT_MAX_CONTEXT="\${MAX_CONTEXT}"
     export BASALT_PARALLEL="\${PARALLEL}"
     export BASALT_REASONING_EFFORT="\${REASONING_EFFORT}"
+    if [[ -n "\${ROUTE_TOPK}" ]]; then
+        export BASALT_ROUTE_TOPK="\${ROUTE_TOPK}"
+    fi
     if [[ -n "\${KV_MODE}" ]]; then
         export BASALT_KV="\${KV_MODE}"
     elif [[ "\${PARALLEL}" -gt 1 ]]; then
@@ -428,7 +456,7 @@ if [[ -z "\${TUNNEL_URL}" ]]; then
 fi
 
 GPU_MEM="\$(nvidia-smi --query-gpu=name,memory.used,memory.total,power.draw --format=csv,noheader)"
-jq -n \
+printf 'ENDPOINT_JSON=%s\n' "\$(jq -cn \
     --arg session "\${SESSION_NAME}" \
     --arg url "\${TUNNEL_URL%/}" \
     --arg gpu "\${GPU_MEM}" \
@@ -444,8 +472,7 @@ jq -n \
         parallel_slots: \$parallel,
         gpu: \$gpu,
         drive_status: \$drive
-    }' | sed 's/^/ENDPOINT_JSON=/' | tr -d '\n' | sed 's/ENDPOINT_JSON=/\nENDPOINT_JSON=/g'
-echo ""
+    }')"
 EOF
 
     echo "[colab-cpp] Deploying pure C++20 Anthropic upstream on Colab L4 '${session}'..."

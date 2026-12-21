@@ -1,6 +1,6 @@
 # Measured Benchmarks (`Qwen4-35B-A3B-Q4_K_M.basalt`)
 
-All figures below are measured on real NVIDIA Ada Lovelace (`sm_89`) hardware running `KurrynDev13/Basalt-Ada` (`commit 45fdef3656`, `-DCMAKE_CUDA_ARCHITECTURES=89 -DBASALT_MODELS=qwen4exp`) with the identical `37.36 GiB` (`40,114,040,782` bytes) v2 model pack:
+All figures below are measured on NVIDIA Ada Lovelace (`sm_89`) hardware running the vendored `engine/` (`-DCMAKE_CUDA_ARCHITECTURES=89 -DBASALT_MODELS=qwen4exp`) with the `37.36 GiB` (`40,114,040,782` bytes) `BASALTMF` v2 pack (the cross-card baseline matrix uses upstream `Basalt-Ada` `45fdef3656` with `k8v4`; the L4 kernel-tuning table uses the current vendored `engine/` with `q4_0` and `int8`):
 
 - **Main model + `Q5_1` Engram**: `dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF` (`Qwen4-35B-A3B-Q4_K_M.gguf`, `34.88 GiB`)
 - **Vision + Video projector**: `mmproj-Qwen4-35B-A3B-BF16.gguf` (`861.00 MiB` `vision/mmproj` + `10.44 MiB` `vision/text_vocab`)
@@ -25,6 +25,21 @@ All figures below are measured on real NVIDIA Ada Lovelace (`sm_89`) hardware ru
 > **RTX 4090 (24 GB, 450W, `1,008 GB/s` GDDR6X) scaling note:** RTX 4090 combines the L4's **`10,240 / 10,240` (`100%` VRAM expert residency)** with `3.36×` L4's memory bandwidth and PCIe 4.0 x16, eliminating both PCIe expert transfers at rest and L4's 72W power-cap throttle.
 
 ## Detailed NVIDIA L4 24 GB workload breakdown
+
+### Vendored `sm_89` CUDA kernel modes (Colab NVIDIA L4 24 GB)
+
+The vendored `engine/` runs coalesced `hc_up_cp`, `q6k_vhead` 2-bit INT8 Tensor Core proxy for `N=2048`, `Dflash2Head::Listed` for `Q6_K`, a 32-block parallel BF16 router with opt-in `BASALT_ROUTE_TOPK` / `BASALT_ROUTE_MIN_W` on all-resident `ar_on()` paths, and `dense_tc_pair` for `sms >= 58`:
+
+| Mode | KV | Spec / Batch | Round Latency | Measured Speed | Notes |
+|---|---|---|---:|---:|---|
+| Upstream `45fdef3656` reference | `k8v4` | `--spec 8` (`parallel=1`) | `31.21 ms` | `70–103.8 tok/s` | Full `248K` Q6_K DFlash2 head (`5.11 ms`), uncoalesced `hc_up_cp`, 4-block router |
+| Lossless single-stream | `q4_0` | `--spec 8` (`parallel=1`) | `21.34 ms` (-32%) | `119.0–148.8 tok/s` | `q6k_vhead` (-61%), `Dflash2Head::Listed` (-42%), `qsaf_wide` (-23%), `dense_tc_pair` |
+| Turbo single-stream (`BASALT_ROUTE_TOPK=5`) | `q4_0` | `--spec 8` (`parallel=1`) | `19.41 ms` (-38%) | `131.1–140.3 tok/s` | Top-5 of 8 routed experts (`ar_on()` all-resident VRAM path) |
+| Lossless 4-way batch | `int8` | `--batch 4 --spec 0` | — | `138.9 tok/s` (`34.7/slot`) | 4 concurrent prompts (`1,024` tok in `7.37s`) |
+| Lossless 8-way batch | `int8` | `--batch 8 --spec 0` | — | `183.9 tok/s` (`23.0/slot`) | 8 concurrent prompts (`2,048` tok in `11.13s`); 256K 8-way HTTP stress test passed 8/8 |
+| Turbo 8-way batch (`BASALT_ROUTE_TOPK=5`) | `int8` | `--batch 8 --spec 0` | — | `203.4 tok/s` (`25.4/slot`) | 8 concurrent prompts (`1,788` tok in `8.79s`) |
+
+### Single-stream feature & long-context breakdown
 
 | Workload | Endpoint | Prompt Tokens | Generated Tokens | Prefill Speed | Decode Speed | DFlash2 Acceptance (`acc` / `dl`) | TTFT |
 |---|---|---:|---:|---:|---:|---|---:|

@@ -67,6 +67,9 @@ public:
 
     bool start(std::string* error = nullptr);
     void stop();
+    void reconfigure(EngineLaunchOptions options, HardwarePreset preset);
+    EngineLaunchOptions options() const;
+    std::string last_error() const;
 
     // Runs a single text generation via GENT (solo mode) or BGENT (multi-slot batch mode).
     // `on_token_text` receives decoded UTF-8 chunks; returning false cancels the generation.
@@ -81,8 +84,8 @@ public:
     int64_t count_tokens(std::string_view prompt, std::string* error = nullptr);
 
     EngineStats stats() const;
-    const std::string& model_alias() const { return options_.model_alias; }
-    const HardwarePreset& preset() const { return preset_; }
+    std::string model_alias() const;
+    HardwarePreset preset() const;
 
 private:
     struct PendingSlot {
@@ -113,9 +116,15 @@ private:
 
     mutable std::mutex state_mu_;
     std::condition_variable ready_cv_;
+#ifdef _WIN32
+    void* child_proc_ = nullptr;
+    void* stdin_handle_ = nullptr;
+    void* stdout_handle_ = nullptr;
+#else
     int child_pid_ = -1;
     int stdin_fd_ = -1;
     int stdout_fd_ = -1;
+#endif
     std::thread reader_thread_;
     bool stopping_ = false;
     bool ready_ = false;

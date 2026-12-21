@@ -1,0 +1,163 @@
+name: Release Windows (Ada sm_89)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      cuda_arch:
+        description: "CUDA SM architecture (89 for RTX 4060 Ti / 4070 / 4080 / 4090 / L4)"
+        required: false
+        default: "89"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-sm89:
+    runs-on: windows-2022
+    env:
+      CUDA_ARCH: ${{ github.event.inputs.cuda_arch || '89' }}
+      CUDA_VERSION: "13.0.2"
+      CUDA_INSTALLER_URL: "https://developer.download.nvidia.com/compute/cuda/13.0.2/network_installers/cuda_13.0.2_windows_network.exe"
+      CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v13.0"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build and test C++20 qwen4-gateway (Windows x64)
+        shell: pwsh
+        run: |
+          cmake -S . -B build-gateway -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-gateway --parallel
+          ctest --test-dir build-gateway --output-on-failure -V
+
+      - name: Install CUDA 13.0 Toolkit (compiler, CCCL, cuobjdump, runtime, cuBLAS)
+        shell: pwsh
+        run: |
+          $installer = "$env:RUNNER_TEMP\cuda_network.exe"
+          Write-Host "Downloading CUDA $env:CUDA_VERSION network installer..."
+          Invoke-WebRequest -Uri $env:CUDA_INSTALLER_URL -OutFile $installer
+          $args = @(
+            "-s",
+            "nvcc_13.0",
+            "cccl_13.0",
+            "cuobjdump_13.0",
+            "cudart_13.0",
+            "cublas_13.0",
+            "cublas_dev_13.0",
+            "curand_dev_13.0",
+            "cuda_profiler_api_13.0",
+            "crt_13.0"
+          )
+          $proc = Start-Process -FilePath $installer -ArgumentList $args -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "CUDA installer exited with code $($proc.ExitCode)"
+          }
+          Remove-Item -Force $installer
+          "$env:CUDA_PATH\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "$env:CUDA_PATH\bin\x64" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "$env:CUDA_PATH\bin\nvcc.exe" --version
+
+      - name: Build vendored Basalt-Ada engine (sm_${{ env.CUDA_ARCH }}, qwen4exp)
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:CUDA_PATH\bin;$env:CUDA_PATH\bin\x64;$env:PATH"
+          cmake -S engine -B build-engine -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_CUDA_ARCHITECTURES=$env:CUDA_ARCH `
+            -DBASALT_MODELS=qwen4exp `
+            -DBUILD_TESTING=OFF
+          cmake --build build-engine --target basalt --parallel
+
+      - name: Package portable Windows release zip
+        shell: pwsh
+        run: |
+          $pkg = "qwen4-basalt-windows-sm$($env:CUDA_ARCH)-x64"
+          New-Item -ItemType Directory -Force -Path "$pkg\profiles", "$pkg\models" | Out-Null
+
+          Copy-Item "build-gateway\qwen4-gateway.exe" "$pkg\qwen4-gateway.exe"
+          $basaltExe = Get-ChildItem -Path "engine\bin\basalt.exe", "build-engine\basalt.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $basaltExe) { throw "basalt.exe not found after build" }
+          Copy-Item $basaltExe.FullName "$pkg\basalt.exe"
+          Copy-Item "profiles\qwen4exp-40x256.prof" "$pkg\profiles\qwen4exp-40x256.prof"
+
+          $dllDirs = @("$env:CUDA_PATH\bin\x64", "$env:CUDA_PATH\bin") | Where-Object { Test-Path $_ }
+          foreach ($dllPattern in @("cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll")) {
+            $found = @()
+            foreach ($dir in $dllDirs) {
+              $found += Get-ChildItem -Path (Join-Path $dir $dllPattern) -ErrorAction SilentlyContinue
+            }
+            if ($found.Count -eq 0) {
+              throw "Required CUDA runtime DLL matching '$dllPattern' not found in: $($dllDirs -join ', ')"
+            }
+            foreach ($dll in $found) {
+              Copy-Item $dll.FullName "$pkg\$($dll.Name)" -Force
+            }
+          }
+
+          @"
+          @echo off
+          setlocal
+          cd /d "%~dp0"
+          echo ============================================================
+          echo  Qwen4-35B-A3B Basalt-Ada C++20 Gateway + WebUI (Ada sm_$($env:CUDA_ARCH))
+          echo  WebUI: http://127.0.0.1:8000
+          echo ============================================================
+          qwen4-gateway.exe ui --host 127.0.0.1 --port 8000 --open-browser
+          pause
+          "@ | Set-Content -Path "$pkg\start-webui.bat" -Encoding ASCII
+
+          @"
+          Qwen4-35B-A3B Basalt-Ada Portable Windows Release (CUDA sm_$($env:CUDA_ARCH))
+          ======================================================================
+
+          1. Requirements:
+             - NVIDIA RTX 4060 Ti 16GB / 4070 / 4080 / 4090 / L4 (Ada Lovelace sm_89)
+             - NVIDIA Driver supporting CUDA 13.0+ (Game Ready / Studio 570+)
+             - 32 GB+ System RAM for 16 GB VRAM cards (hot experts in VRAM, cold experts in RAM)
+
+          2. Quick Start (WebUI + ModelScope Download):
+             - Double-click start-webui.bat (opens http://127.0.0.1:8000 automatically)
+               or run: qwen4-gateway.exe ui --port 8000 --open-browser
+               (direct `qwen4-gateway.exe ui` defaults to http://127.0.0.1:18080)
+             - In the ModelScope / Mirror panel, enter a repository or HTTPS URL and click Download.
+             - Select preset "auto" (selects rtx4060ti-16g on 4060 Ti 16GB) and click Start.
+
+          3. Headless CLI Mode (Anthropic /v1/messages only, WebUI disabled):
+             qwen4-gateway.exe serve --model models\Qwen4-35B-A3B-Q4_K_M.basalt --preset auto --host 127.0.0.1 --port 18080
+
+          4. Optional Tuning Environment Variables:
+             - BASALT_DFLASH2_BASE_VOCAB=16384  (smaller draft vocab; exact full-vocab verification)
+             - BASALT_ROUTE_TOPK=5              (24 GB+ all-resident GPUs only: top-5 of 8 experts)
+          "@ | Set-Content -Path "$pkg\README-WINDOWS.txt" -Encoding UTF8
+
+          $zipName = "$pkg.zip"
+          Compress-Archive -Path $pkg -DestinationPath $zipName -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $zipName).Hash.ToLower()
+          "$hash  $zipName" | Set-Content -Path "SHA256SUMS.txt" -Encoding ASCII
+          Get-ChildItem $zipName, SHA256SUMS.txt
+
+      - name: Upload portable Windows release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qwen4-basalt-windows-sm${{ env.CUDA_ARCH }}-x64
+          path: |
+            qwen4-basalt-windows-sm*-x64.zip
+            SHA256SUMS.txt
+
+      - name: Publish GitHub Release on tag push
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            qwen4-basalt-windows-sm*-x64.zip
+            SHA256SUMS.txt
