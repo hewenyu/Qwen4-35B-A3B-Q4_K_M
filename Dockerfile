@@ -1,19 +1,13 @@
 # syntax=docker/dockerfile:1
 #
-# Ultra-lightweight single-layer NVIDIA Ada Lovelace (sm_89: RTX 4090 / RTX 4080 / NVIDIA L4 / L40S)
-# container image for Qwen4-35B-A3B (Q4_K_M + mmproj-BF16 + DFlash2) on Basalt-Ada.
+# Zero-Python single-layer NVIDIA Ada Lovelace (sm_89: NVIDIA L4 / RTX 4090 / RTX 4080 / L40S)
+# container image for Qwen4-35B-A3B (Q4_K_M + mmproj-BF16 + DFlash2) on Basalt-Ada + C++20 Anthropic Gateway.
 #
 # Design:
-#   1. Zero heavy pre-baked nvidia/cuda:*-devel or *-runtime pulls: starts from pure ubuntu:24.04 (~29 MiB).
-#   2. Mirrors NVIDIA's official CUDA APT keyring, ld.so.conf.d, and OCI runtime ENV contract while
-#      installing only the exact minimal CUDA 13.5 packages required to compile (cuda-minimal-build-13-5 +
-#      libcublas-dev-13-5) and run (cuda-cudart-13-5 + libcublas-13-5 + cuda-compat-13-5).
-#   3. Strips all build toolchains, APT caches, docs, and intermediate layers into a single runnable
-#      `FROM scratch` layer (`RootFS.Layers == 1`).
-#
-# Targets:
-#   - runtime    (default): 1-layer engine + minimal CUDA 13.5 + R580+ compat + FFmpeg NVDEC + profile + qwen4-ctl
-#   - all-in-one (optional): 1-layer offline image embedding models/*.basalt inside /models
+#   1. Starts from pure ubuntu:24.04 (~29 MiB) with minimal CUDA 13.5 packages.
+#   2. Compiles C++/CUDA Basalt-Ada (sm_89, qwen4exp) AND our standalone C++20 `qwen4-gateway`
+#      (Anthropic /v1/messages SSE/thinking/tool_use + Key Issuer + Multi-Colab Pool Router).
+#   3. Zero Python runtime in `rootfs` / `runtime` / `all-in-one` targets (`RootFS.Layers == 1`).
 
 ARG UBUNTU_TAG=24.04
 ARG CUDA_APT_VERSION=13-5
@@ -21,7 +15,7 @@ ARG CUDA_DOT_VERSION=13.5
 ARG CUDA_RELEASE_LABEL=13.5.0
 ARG CUDA_REPO_URL=https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64
 
-# ------------------------------------------------------------------ Stage 1: Minimal CUDA sm_89 builder (from pure ubuntu:24.04)
+# ------------------------------------------------------------------ Stage 1: Minimal CUDA sm_89 + C++20 builder
 FROM docker.io/library/ubuntu:${UBUNTU_TAG} AS builder
 
 ARG CUDA_APT_VERSION
@@ -44,10 +38,8 @@ RUN apt-get update \
         cmake \
         curl \
         git \
+        libcurl4-openssl-dev \
         ninja-build \
-        python3 \
-        python3-pip \
-        python3-venv \
     && curl -fsSL "${CUDA_REPO_URL}/cuda-keyring_1.1-1_all.deb" -o /tmp/cuda-keyring.deb \
     && dpkg -i /tmp/cuda-keyring.deb \
     && rm -f /tmp/cuda-keyring.deb \
@@ -72,21 +64,17 @@ RUN cmake -S . -B build -G Ninja \
     && cmake --build build -j"$(nproc)" \
     && (strip --strip-unneeded /opt/basalt/bin/* || true)
 
-COPY pyproject.toml README.md /tmp/qwen4-basalt/
-COPY src /tmp/qwen4-basalt/src
+COPY CMakeLists.txt /tmp/qwen4-gateway/CMakeLists.txt
+COPY cpp /tmp/qwen4-gateway/cpp
 
-RUN python3 -m venv /opt/basalt/.venv \
-    && /opt/basalt/.venv/bin/pip install --no-cache-dir \
-        -r /opt/basalt/requirements.txt \
-        "huggingface_hub>=1.0.0" \
-        "hf-xet>=1.0.0" \
-        "numpy>=1.26.0" \
-        /tmp/qwen4-basalt \
-    && rm -rf /opt/basalt/.venv/lib/python*/site-packages/pip* \
-              /opt/basalt/.venv/lib/python*/site-packages/setuptools* \
-    && find /opt/basalt/.venv -type d -name "__pycache__" -exec rm -rf {} +
+RUN cmake -S /tmp/qwen4-gateway -B /tmp/qwen4-gateway/build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DQWEN4_BUILD_TESTS=OFF \
+    && cmake --build /tmp/qwen4-gateway/build -j"$(nproc)" \
+    && cp /tmp/qwen4-gateway/build/qwen4-gateway /opt/basalt/bin/qwen4-gateway \
+    && strip --strip-unneeded /opt/basalt/bin/qwen4-gateway
 
-# ------------------------------------------------------------------ Stage 2: Minimal runtime rootfs (from pure ubuntu:24.04)
+# ------------------------------------------------------------------ Stage 2: Zero-Python minimal runtime rootfs
 FROM docker.io/library/ubuntu:${UBUNTU_TAG} AS rootfs
 
 ARG CUDA_APT_VERSION
@@ -110,19 +98,14 @@ RUN apt-get update \
         libavcodec60 \
         libavformat60 \
         libavutil58 \
+        libcurl4t64 \
         libgomp1 \
         libswscale7 \
-        python3 \
     && ln -sfn "/usr/local/cuda-${CUDA_DOT_VERSION}" /usr/local/cuda \
     && printf "/usr/local/nvidia/lib\n/usr/local/nvidia/lib64\n/usr/local/cuda/lib64\n/usr/local/cuda/targets/x86_64-linux/lib\n" > /etc/ld.so.conf.d/nvidia.conf \
-    && mkdir -p /opt/basalt /data/profiles /models
+    && mkdir -p /opt/basalt/data/profiles /data/profiles /models
 
-COPY --from=builder /opt/basalt/.venv                /opt/basalt/.venv
 COPY --from=builder /opt/basalt/bin                  /opt/basalt/bin
-COPY --from=builder /opt/basalt/serve                /opt/basalt/serve
-COPY --from=builder /opt/basalt/tools                /opt/basalt/tools
-COPY --from=builder /opt/basalt/data                 /opt/basalt/data
-COPY --from=builder /opt/basalt/requirements.txt     /opt/basalt/requirements.txt
 COPY --from=builder /opt/basalt/LICENSE              /opt/basalt/LICENSE
 COPY --from=builder /opt/basalt/THIRD_PARTY_LICENSES /opt/basalt/THIRD_PARTY_LICENSES
 
@@ -144,8 +127,7 @@ RUN chmod +x /usr/local/bin/docker-entrypoint.sh \
         /usr/share/man/* \
         /usr/share/info/* \
         /usr/share/locale/* \
-        /tmp/* \
-    && find /opt/basalt -type d -name "__pycache__" -exec rm -rf {} +
+        /tmp/*
 
 # ------------------------------------------------------------------ Stage 3: Optional all-in-one 1-layer offline target
 FROM rootfs AS rootfs-all-in-one
@@ -155,7 +137,7 @@ FROM scratch AS all-in-one
 ARG CUDA_RELEASE_LABEL
 COPY --from=rootfs-all-in-one / /
 
-ENV PATH=/opt/basalt/.venv/bin:/opt/basalt/bin:/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+ENV PATH=/opt/basalt/bin:/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda/lib64 \
     NVARCH=x86_64 \
     CUDA_VERSION=${CUDA_RELEASE_LABEL} \
@@ -164,8 +146,6 @@ ENV PATH=/opt/basalt/.venv/bin:/opt/basalt/bin:/usr/local/nvidia/bin:/usr/local/
     NVIDIA_DRIVER_CAPABILITIES=compute,utility \
     NVIDIA_REQUIRE_CUDA="cuda>=13.0" \
     HOME=/data \
-    PYTHONUNBUFFERED=1 \
-    HF_XET_HIGH_PERFORMANCE=1 \
     BASALT_PORT=18080 \
     BASALT_MAX_CONTEXT=262144
 
@@ -176,12 +156,12 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \
 
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 
-# ------------------------------------------------------------------ Stage 4: Default single-layer ultra-lightweight runtime target
+# ------------------------------------------------------------------ Stage 4: Default single-layer zero-Python runtime target
 FROM scratch AS runtime
 ARG CUDA_RELEASE_LABEL
 COPY --from=rootfs / /
 
-ENV PATH=/opt/basalt/.venv/bin:/opt/basalt/bin:/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+ENV PATH=/opt/basalt/bin:/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda/lib64 \
     NVARCH=x86_64 \
     CUDA_VERSION=${CUDA_RELEASE_LABEL} \
@@ -190,8 +170,6 @@ ENV PATH=/opt/basalt/.venv/bin:/opt/basalt/bin:/usr/local/nvidia/bin:/usr/local/
     NVIDIA_DRIVER_CAPABILITIES=compute,utility \
     NVIDIA_REQUIRE_CUDA="cuda>=13.0" \
     HOME=/data \
-    PYTHONUNBUFFERED=1 \
-    HF_XET_HIGH_PERFORMANCE=1 \
     BASALT_PORT=18080 \
     BASALT_MAX_CONTEXT=262144
 

@@ -5,10 +5,10 @@ cd /opt/basalt
 
 if [ "$#" -gt 0 ]; then
     case "$1" in
-        qwen4-ctl|basalt|basalt-bench|basalt-probe|basalt-vision|python|python3|sh|bash)
+        qwen4-gateway|basalt|basalt-bench|basalt-probe|basalt-vision|sh|bash)
             exec "$@"
             ;;
     esac
 fi
 
-exec /opt/basalt/.venv/bin/qwen4-ctl entrypoint -- "$@"
+exec /opt/basalt/bin/qwen4-gateway serve "$@"

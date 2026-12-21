@@ -1,15 +1,16 @@
 # AGENTS.md
 
-`Qwen4-35B-A3B-Q4_K_M` ships a single-layer NVIDIA Ada Lovelace (`sm_89`) Docker deployment and hardware-aware control plane for `Qwen4-35B-A3B` (`dealignai` `Q4_K_M` + `mmproj-BF16` + `RadixArk` `DFlash2`) on `Basalt-Ada`. Read [docs/architecture.md](docs/architecture.md) before changing `src/qwen4_basalt/`, `Dockerfile`, or `scripts/`; follow [docs/AGENTS.md](docs/AGENTS.md) when writing documentation.
+`Qwen4-35B-A3B-Q4_K_M` ships a **zero-Python, pure C++20** Anthropic Messages API gateway (`qwen4-gateway`), multi-Colab L4 pool router, API key issuer, and single-layer NVIDIA Ada Lovelace (`sm_89`) Docker deployment for `Qwen4-35B-A3B` on `Basalt-Ada`. Read [docs/architecture.md](docs/architecture.md) before changing `cpp/`, `Dockerfile`, or `scripts/`; follow [docs/AGENTS.md](docs/AGENTS.md) when writing documentation.
 
 ## Repository layout
 
 ```text
-src/qwen4_basalt/  hardware detection, Basalt v2 config builder, .basalt pack verifier/builder, container entrypoint
-tests/             pytest unit and CLI tests for presets, config generation, and BASALTMF v2 pack validation
+cpp/include/qwen4/ C++20 headers (JSON, SHA-256, BASALTMF v2 & BPE decoder, presets, Qwen4 protocol, Basalt IPC, KeyStore, PoolRouter, HTTP server)
+cpp/src/           C++20 implementation and `qwen4-gateway` CLI entrypoint
+cpp/tests/         C++20 unit/integration tests and mock `basalt --serve` worker binary
 config/            reference Basalt v2 configurations for NVIDIA L4 (24 GB), RTX 4090 (24 GB), and RTX 4080 (16 GB)
 profiles/          calibrated hot-expert placement profile (qwen4exp-40x256.prof)
-scripts/           container entrypoint wrapper, single-layer Docker image verifier, and governance gates
+scripts/           container entrypoint, Colab L4 pool automation, single-layer verifier, governance gates
 docs/              current-state architecture, configuration, benchmark results, and deployment cookbooks
 .agents/notes/     decision records: why, and what was rejected (.agents/notes/README.md)
 ```
@@ -17,8 +18,8 @@ docs/              current-state architecture, configuration, benchmark results,
 ## Commands
 
 ```sh
-python3 -m pytest -q
-python3 -m pytest tests/test_config_builder.py -q
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j4
+ctest --test-dir build --output-on-failure -V
 docker buildx build --platform linux/amd64 --target runtime -t qwen4-basalt:sm89 .
 bash scripts/verify-single-layer.sh qwen4-basalt:sm89
 node scripts/governance/verify-doc-budgets.mjs
@@ -29,24 +30,23 @@ node scripts/governance/verify-md-links.mjs
 ## Before designing a change
 
 - **Search decision memory first.** `rg -l -i "<module or concept>" .agents/notes/{implemented,rejected,proposed} | xargs head -n 3`, then read matching notes. Never re-propose a rejected option without new evidence that beats its recorded reason ([format](.agents/notes/README.md)).
-- **Mock only external boundaries** (`nvidia-smi` subprocess output, filesystem `/proc/meminfo`, network downloads, HTTP endpoints). Test `BASALTMF` header parsing and Basalt v2 JSON generation against real binary headers and CLI entry paths.
+- **Zero-Python runtime invariant.** Do not reintroduce Python files, virtualenvs, or `serve/` into `cpp/`, `Dockerfile`, or `scripts/verify-single-layer.sh` ([rationale](.agents/notes/implemented/architecture/2026-12-20-cpp20-zero-python-anthropic-gateway-and-colab-pool.md)).
+- **Test real wire protocols.** Test `BASALTMF` v2 binary headers, Qwen4 `<think>`/`<tool_call>` parsing, Anthropic SSE streaming, `KeyStore` auth/accounting, and `PoolRouter` failover against real C++ mock stdio workers and loopback TCP sockets.
 
 ## Conventions
 
 - **One home per fact.** State a rule once in its owning document and link to it elsewhere ([tiers](docs/AGENTS.md)).
 - **Docs describe the current system; notes hold the why.** Rationale and rejected alternatives belong in an [Agent Note](.agents/notes/README.md), not in `docs/` or code comments.
-- **Default to no comments.** Prefer self-explanatory names and types; keep only external quirks, public docstrings, license headers, and one-line links to an owning note or issue.
-- **Write an Agent Note only for non-trivial decisions.** Mechanical fixes and copy edits are exempt ([threshold](.agents/notes/README.md)).
-- **Extend hardware presets through `PRESET_REGISTRY`.** Register new GPU presets in `src/qwen4_basalt/presets.py`; never add GPU-model `if/elif` branches inside `config_builder.py` or `entrypoint.py`.
-- **Single-layer image invariant.** Both `runtime` and `all-in-one` targets in `Dockerfile` must terminate in `FROM scratch` copying a cleaned rootfs (`len(.RootFS.Layers) == 1`), enforced by `scripts/verify-single-layer.sh` ([rationale](.agents/notes/implemented/architecture/2026-12-07-scratch-rootfs-over-multilayer-runtime.md)).
-- **Never disrupt co-tenant GPUs.** Default container configuration binds a single target GPU (`BASALT_GPU=0` inside container visibility) and validates `CUDA_VISIBLE_DEVICES` / `NVIDIA_VISIBLE_DEVICES` isolation in `docker-compose.yml`.
-- **Fail loudly on invalid configuration or corrupt packs.** Reject malformed environment overrides and truncated `.basalt` headers before invoking `basalt serve`.
+- **Default to no comments.** Prefer self-explanatory names and types; keep only external quirks, public headers, and one-line links to an owning note.
+- **Extend hardware presets through `preset_registry()`.** Register new GPU presets in `cpp/src/presets.cpp`; never scatter GPU-model branches across `basalt_engine.cpp` or `main.cpp`.
+- **Single-layer image invariant.** Both `runtime` and `all-in-one` targets in `Dockerfile` must terminate in `FROM scratch` (`len(.RootFS.Layers) == 1`), enforced by `scripts/verify-single-layer.sh` ([rationale](.agents/notes/implemented/architecture/2026-12-07-scratch-rootfs-over-multilayer-runtime.md)).
+- **Never disrupt co-tenant GPUs.** Default container configuration binds a single target GPU (`BASALT_GPU=0` inside container visibility) and validates `HOST_GPU_ID` isolation in `docker-compose.yml`.
+- **Fail loudly on invalid configuration or corrupt packs.** Reject malformed environment overrides, invalid `parallel > 1` KV modes, and corrupt `.basalt` SHA-256 headers before spawning `bin/basalt`.
 
 ## Before finishing a change
 
-- Run `python3 -m pytest -q` and all three `node scripts/governance/verify-*.mjs` scripts.
+- Run `ctest --test-dir build --output-on-failure -V` and all three `node scripts/governance/verify-*.mjs` scripts.
 - When changing `Dockerfile` or `scripts/`, rebuild the `linux/amd64` image and run `bash scripts/verify-single-layer.sh`.
-- Prove each new or modified check fails on an invalid input before declaring it working.
 - Update `README.md`, `docs/`, and the owning Agent Note in the same change as the behavior.
 
 ## Editing these instructions

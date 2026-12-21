@@ -1,20 +1,11 @@
-__pycache__/
-*.py[cod]
-*$py.class
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-*.egg-info/
-dist/
+# Local build artifacts and model data
 build/
-.venv/
-uv.lock
 .env
 models/*.basalt
 models/*.gguf
-models/*.safetensors
-models/tmp/
-data/
+models/*.part
+data/*
 !data/.gitkeep
-.data/
-*.DS_Store
+*.o
+*.a
+.DS_Store

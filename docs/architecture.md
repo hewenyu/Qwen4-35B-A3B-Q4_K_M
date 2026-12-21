@@ -1,42 +1,35 @@
 # Architecture
 
-`Qwen4-35B-A3B-Q4_K_M` packages the `KurrynDev13/Basalt-Ada` inference engine (`sm_89`, `qwen4exp` architecture only), CUDA 13.5 runtime + R580+ compatibility layer, NVDEC-enabled FFmpeg shared libraries, calibrated hot-expert placement profile (`qwen4exp-40x256.prof`), and the `qwen4_basalt` control plane into a single-layer OCI container image (`len(.RootFS.Layers) == 1`).
+`Qwen4-35B-A3B-Q4_K_M` ships a **zero-Python, pure C++20** serving stack (`qwen4-gateway`) paired with `KurrynDev13/Basalt-Ada` (`sm_89`, `qwen4exp` architecture only), CUDA 13.5 runtime + R580+ compatibility layer, NVDEC-enabled FFmpeg shared libraries, and the calibrated hot-expert profile (`qwen4exp-40x256.prof`) inside a single-layer OCI image (`len(.RootFS.Layers) == 1`).
 
 ## Component map
 
 ```mermaid
 flowchart LR
-    Client["OpenAI / Anthropic / Web UI Client"] -->|"HTTP :18080"| Server["Basalt Python Server (serve/)"]
-    Entry["qwen4-ctl entrypoint"] -->|"generates /data/basalt_config.json"| Server
-    Entry -->|"seeds /data/profiles/qwen4exp-40x256.prof"| Engine
-    Server -->|"stdio IPC"| Engine["basalt (CUDA 13.5 sm_89, qwen4exp)"]
-    Engine -->|"VRAM tier"| VRAM["Ada GPU VRAM (Attention, KV k8v4, DFlash2, Hot Experts, Dynamic Vision)"]
-    Engine -->|"Pinned RAM tier"| RAM["Host RAM (AVX2 / AVX-512 Cold Experts, PLE Table, Session Cache)"]
-    Engine -->|"NVMe tier"| SSD["Host NVMe (/models/.basalt + /data Conversation Disk Cache)"]
-    Engine -->|"dlopen + NVDEC"| FFmpeg["libavformat60 / libavcodec60 + libnvcuvid"]
+    Client["Claude Code / Anthropic SDK"] -->|"POST /v1/messages (x-api-key)"| Pool["qwen4-gateway pool (C++20 Router + KeyStore)"]
+    Pool -->|"HTTPS CF Tunnel (Sticky KV Affinity + Failover)"| Node1["Colab L4 #1: qwen4-gateway serve (C++20)"]
+    Pool -->|"HTTPS CF Tunnel (Least-Inflight)"| Node2["Colab L4 #N: qwen4-gateway serve (C++20)"]
+    Node1 -->|"POSIX Pipe IPC (GENT/BGENT/T/BT/DONE)"| Engine1["bin/basalt --serve (CUDA 13.5 sm_89)"]
+    Engine1 -->|"VRAM tier"| VRAM["L4 24GB VRAM (10,240 Experts, k8v4/int8 KV, DFlash2)"]
+    Engine1 -->|"Pinned RAM + NVMe"| Storage["Host RAM + /models/.basalt + /data Cache"]
 ```
 
-## Memory hierarchy (`qwen4exp` 3-tier execution)
+## Pure C++20 modules (`cpp/`)
 
-`Qwen4-35B-A3B` contains 40 MoE layers with 256 routed experts per layer (`10,240` experts total, ~3B active parameters per token) plus a 160M-row `Q5_1` Engram (`per_layer_token_embd`) table:
+- `json.hpp` / `json.cpp`: Self-contained UTF-8 JSON DOM parser and serializer.
+- `sha256.hpp` / `sha256.cpp`: SHA-256 digest, `/dev/urandom` CSPRNG key generation, and constant-time secret comparison.
+- `basalt_pack.hpp` / `basalt_pack.cpp`: Binary `BASALTMF` v2 parser, `meta` SHA-256 validator, and GPT-2 byte-level BPE streaming UTF-8 `TokenDecoder` reading `tokenizer/vocab.json` directly from `.basalt`.
+- `presets.hpp` / `presets.cpp`: `preset_registry()` (`l4-24g`, `rtx4090-24g`, `rtx4080-16g`, `rtx4070-12g`, `l40s-48g`), `nvidia-smi` + `/proc/meminfo` hardware probe, and `bin/basalt --serve` argument builder.
+- `qwen4_protocol.hpp` / `qwen4_protocol.cpp`: Anthropic Messages to Qwen4 `<|im_start|>` template renderer (`system`, `thinking` / `budget_tokens` / `effort`, `tools`, `tool_use`, `tool_result`, `tool_choice`) and byte-safe `Qwen4StreamParser` state machine emitting `ThinkingDelta`, `TextDelta`, and typed `ToolCall` events without leaking partial XML tags.
+- `basalt_engine.hpp` / `basalt_engine.cpp`: Direct POSIX `pipe`/`fork`/`execvp` supervisor for `bin/basalt --serve`, driving solo (`GENT`) and concurrent multi-slot batch (`BGENT`/`BADM`/`BT`/`BDONE`) generation, `PROMPT`/`PFREE` token counting, and instant `STOP`/`BSTOP` cancellation.
+- `key_store.hpp` / `key_store.cpp`: Multi-key issuer (`sk-ant-qwen4-...`), hashed secret storage (`0600` atomic JSON), revocation, per-key token budget enforcement, and real-time token usage accounting.
+- `pool_router.hpp` / `pool_router.cpp`: `libcurl`-backed multi-Colab L4 HTTPS router with background `/health` probes, sticky prefix-cache affinity, least-inflight load balancing, automatic failover on `502`/`503`/`504` or transport errors, and zero-buffering SSE pass-through with usage extraction.
+- `http_server.hpp` / `http_server.cpp`: POSIX HTTP/1.1 + chunked SSE server exposing `POST /v1/messages`, `POST /v1/messages/count_tokens`, `GET /v1/models`, `GET /health`, `GET /v1/status`, `/v1/admin/keys`, and `/v1/admin/backends`.
 
-1. **GPU VRAM (`sm_89`)**: Holds dense attention/GDN projections, elastic `k8v4` KV cache (`INT8` keys + Hadamard `Q4_0` values, `816 B/cell`), the `515 MiB` `Q8_0` `DFlash2` block-diffusion drafter (`--spec 8`, mathematically lossless verification), dynamic GPU Vision/NVDEC buffers borrowed on demand, and the hottest routed experts (`~6,530 / 10,240` slots on 16 GB cards; `~9,400+ / 10,240` slots on 24 GB L4 / RTX 4090 cards).
-2. **Page-locked System RAM**: Holds remaining experts computed or streamed over PCIe 4.0 x16, conversation checkpoints, and a `2 GiB` active conversation parking tier (`--conversation-cache-mib 2048`). When host RAM exceeds `~48 GiB`, `--ple-io auto` locks the `Q5_1` Engram table in RAM; on `32 GiB` hosts it switches automatically to 4 KiB Direct I/O reads.
-3. **Host NVMe SSD (`/models` and `/data`)**: Stores the single `37.36 GiB` `Qwen4-35B-A3B-Q4_K_M.basalt` v2 file (`BASALTMF` header + 2 MiB-aligned sections) and the `16 GiB` persistent conversation cache (`--conversation-cache-disk-mib 16384`) that survives container restarts.
+## Single-layer zero-Python container layout
 
-## Container build and single-layer layout
+`Dockerfile` starts from pure `ubuntu:24.04`:
 
-`Dockerfile` starts directly from pure `docker.io/library/ubuntu:24.04` (~29 MiB) rather than multi-gigabyte pre-baked `nvidia/cuda` images, mirroring NVIDIA's official `cuda-keyring` repository setup, `/etc/ld.so.conf.d/nvidia.conf`, and OCI runtime environment contract across four stages:
-
-1. `builder` (`ubuntu:24.04` + minimal CUDA 13.5 compiler): Registers `cuda-keyring_1.1-1_all.deb`, installs only `cuda-minimal-build-13-5` (`nvcc`, `cudart-dev`, `cccl`, `cuobjdump`) and `libcublas-dev-13-5`, compiles `Basalt-Ada` with `-DCMAKE_CUDA_ARCHITECTURES=89 -DBASALT_MODELS=qwen4exp -DBUILD_TESTING=OFF`, strips debug symbols from `/opt/basalt/bin/*`, and builds `/opt/basalt/.venv` with `serve/` dependencies, `huggingface_hub`, `hf-xet`, `numpy`, and `qwen4_basalt`.
-2. `rootfs` (`ubuntu:24.04` + minimal CUDA 13.5 runtime): Installs only `cuda-cudart-13-5`, `libcublas-13-5`, `cuda-compat-13-5` (`/usr/local/cuda/compat` for R580 cloud L4 forward compatibility), `libavformat60`, `libavcodec60`, `libavutil58`, `libswscale7`, `libgomp1`, `curl`, and `python3`; configures `/etc/ld.so.conf.d/nvidia.conf` and `/usr/local/cuda`; copies `/opt/basalt`, `profiles/qwen4exp-40x256.prof`, `config/`, and `/usr/local/bin/docker-entrypoint.sh`; purges `cuda-keyring`, APT lists/caches, docs, manpages, and locales; and runs `ldconfig`.
-3. `all-in-one` (`FROM scratch`): Optional offline single-layer target copying `rootfs` plus `models/*.basalt`.
-4. `runtime` (`FROM scratch`, default target, `1.52 GiB` uncompressed / `796.6 MiB` gzip): Copies `rootfs` in a single `COPY --from=rootfs / /` instruction and declares `NVIDIA_DRIVER_CAPABILITIES=compute,utility` plus `NVIDIA_REQUIRE_CUDA=cuda>=13.0` for out-of-the-box startup across bare-metal and Docker-in-Docker GeForce/Tesla R580+ hosts (`-e NVIDIA_DRIVER_CAPABILITIES=compute,utility,video` enables optional host NVDEC passthrough on bare metal).
-
-## Control-plane modules (`src/qwen4_basalt/`)
-
-- `presets.py`: Owns `HardwareInfo`, `HardwarePreset`, `PRESET_REGISTRY`, `detect_hardware()`, and `select_preset()`. Extend hardware support by calling `register_preset()`.
-- `config_builder.py`: Owns `RenderOptions` and `build_basalt_config()`, mapping presets and `BASALT_*` environment variables into validated Basalt v2 JSON.
-- `pack_manager.py`: Owns `inspect_basalt_pack()` (`BASALTMF` v2 binary header and `meta` SHA-256 verification), `resolve_download_hub()` (concurrent GeoIP + reachability region detection between ModelScope and Hugging Face), and `build_pack()` (`convert.py` + `--dflash2` attachment).
-- `entrypoint.py`: Seeds `/data/profiles/qwen4exp-40x256.prof`, verifies or provisions `/models/Qwen4-35B-A3B-Q4_K_M.basalt`, writes `/data/basalt_config.json`, isolates `BASALT_API_KEY` into a `0600` keyfile, and `exec`s `/opt/basalt/bin/basalt serve`.
-- `cli.py`: Exposes `qwen4-ctl` subcommands (`render-config`, `inspect-pack`, `build-pack`, `smoke-test`, `unload`, `entrypoint`).
+1. `builder`: Installs `cuda-minimal-build-13-5`, `libcublas-dev-13-5`, and `libcurl4-openssl-dev`; compiles `Basalt-Ada` (`sm_89`, `qwen4exp`) and `qwen4-gateway`; strips all binaries.
+2. `rootfs`: Installs only `cuda-cudart-13-5`, `libcublas-13-5`, `cuda-compat-13-5`, `libcurl4t64`, `libgomp1`, FFmpeg 6 runtime libs, and `curl` — **no `python3` or `.venv`**. Copies `/opt/basalt/bin/*`, `profiles/qwen4exp-40x256.prof`, `config/`, and `/usr/local/bin/docker-entrypoint.sh`.
+3. `runtime` / `all-in-one` (`FROM scratch`): Single OCI layer verified by `scripts/verify-single-layer.sh`.

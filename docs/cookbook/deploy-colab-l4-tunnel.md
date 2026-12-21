@@ -1,79 +1,78 @@
-# Deploy on Google Colab L4 with Cloudflare Tunnel and API Key
+# Deploy on Google Colab L4 Pool with C++20 Anthropic Gateway & Cloudflare Tunnel
 
-`scripts/colab-l4-service.sh` automates a persistent or on-demand **Google Colab NVIDIA L4 (24 GB)** deployment exposing `Qwen4-35B-A3B` (`256K` context, `100%` VRAM expert residency, `DFlash2` `--spec 8`, OpenAI + Anthropic endpoints) over an HTTPS **Cloudflare Tunnel** protected by Bearer / `x-api-key` authentication.
+`scripts/colab-l4-service.sh` automates single-node or multi-node **Google Colab NVIDIA L4 (24 GB)** deployments running the **zero-Python C++20 `qwen4-gateway`** directly over `Basalt-Ada` (`sm_89`, `256K` context, `DFlash2` `--spec 8`) and exposing **Anthropic `/v1/messages`** over HTTPS Cloudflare Tunnels.
 
 ## Prerequisites
 
-- [`google-colab-cli`](https://pypi.org/project/google-colab-cli/) (`colab`) installed and authenticated on your workstation (`colab sessions` succeeds), with Colab compute units sufficient for an `L4` runtime.
-- Python 3.10+ locally.
+- Local C++20 toolchain (`cmake`, `clang++`/`g++`, `libcurl`), `jq`, and [`google-colab-cli`](https://pypi.org/project/google-colab-cli/) (`colab`).
+- `Qwen4-35B-A3B-Q4_K_M.basalt` cached in Google Drive at `/content/drive/MyDrive/Qwen4-35B-A3B-Q4_K_M/models/` (or accessible via `BASALT_PACK_URL`).
 
-All local session handles, API keys, and tunnel metadata live in `data/colab/` (`0700` directory, `0600` files, gitignored) so co-tenant Colab sessions in `~/.config/colab-cli/sessions.json` remain untouched.
+## Step 1: Launch one or more Colab L4 nodes
 
-## Step 1: Launch L4, API key auth, and Cloudflare Tunnel
+Single L4 node (`qwen4-l4-1`):
 
 ```sh
 make colab-up
 ```
 
-Or pass a custom API key (and optional Cloudflare Zero Trust named-tunnel token):
+Multi-node Colab L4 pool (e.g., 2 or 3 concurrent L4 GPUs to multiply total token throughput):
 
 ```sh
-bash scripts/colab-l4-service.sh up \
-  --api-key "sk-your-custom-team-key"
+bash scripts/colab-l4-service.sh pool-up --count 2
 ```
 
-On startup, `scripts/colab-l4-service.sh up`:
+For higher per-GPU concurrency on each L4, enable batch slots with `int8` KV:
 
-1. Allocates or reuses the isolated `qwen4-basalt-l4` Colab L4 session (`data/colab/sessions.json`).
-2. Mounts Google Drive at `/content/drive` and uses a dedicated repository folder (`/content/drive/MyDrive/Qwen4-35B-A3B-Q4_K_M`, with `models/` and `profiles/` subdirectories so artifacts never collide with other projects).
-3. Reads the API key from `--api-key`, `BASALT_API_KEY`, or `data/colab/api_key.txt` (generating and saving a `sk-qwen4-...` key on first run).
-4. Streams `/opt/basalt` and `/usr/local/cuda-13.5` directly from the prebuilt single-layer image `ghcr.io/hewenyu/qwen4-35b-a3b-q4_k_m:sm89` without compiling CUDA sources on the VM.
-5. Restores `Qwen4-35B-A3B-Q4_K_M.basalt` (`37.36 GiB`) sequentially from `/content/drive/MyDrive/Qwen4-35B-A3B-Q4_K_M/models/` onto local VM SSD if already cached (skipping Hugging Face download and 5-minute `.basalt` conversion while keeping runtime `O_DIRECT`/`mmap` off FUSE), or builds and atomically saves it to Google Drive on first run.
-6. Preloads all `10,240` experts into L4's `24 GB` VRAM (`l4-24g` preset, `max-context=262144`) and starts `cloudflared` (`https://<subdomain>.trycloudflare.com` by default, or `CF_TUNNEL_TOKEN` custom domain).
+```sh
+bash scripts/colab-l4-service.sh up --session qwen4-l4-1 --parallel 4 --kv int8
+```
 
-## Step 2: Share and verify the HTTPS endpoint
+Each Colab VM automatically:
+1. Extracts C++/CUDA `/opt/basalt/bin/basalt` + CUDA 13.5 compat libs from GHCR.
+2. Uses `/opt/basalt/bin/qwen4-gateway` (or compiles `cpp/` on the VM in ~4 seconds with `g++ -O3 -std=c++20` if absent).
+3. Verifies `Qwen4-35B-A3B-Q4_K_M.basalt` using the native C++ `BASALTMF` v2 inspector.
+4. Starts `qwen4-gateway serve` + `cloudflared tunnel` and registers the HTTPS tunnel into `data/colab/pool.json`.
 
-`make colab-status` prints the live connection card saved in `data/colab/endpoint.json`:
+## Step 2: Issue your own Anthropic API keys
+
+```sh
+# Issue a key (optionally cap total tokens with --max-tokens)
+bash scripts/colab-l4-service.sh key-create --label claude-code
+
+# List keys and live token usage ledger
+bash scripts/colab-l4-service.sh key-list
+
+# Revoke a key immediately
+bash scripts/colab-l4-service.sh key-revoke <KEY_ID>
+```
+
+## Step 3: Start the C++20 multi-Colab pool router locally
+
+```sh
+make colab-pool-start
+```
+
+Point Claude Code or any Anthropic SDK at `http://127.0.0.1:18080` (or directly at a single Colab `https://<tunnel>.trycloudflare.com`):
+
+```sh
+export ANTHROPIC_BASE_URL="http://127.0.0.1:18080"
+export ANTHROPIC_API_KEY="sk-ant-qwen4-..."
+export ANTHROPIC_MODEL="Qwen4-35B-A3B"
+```
+
+You can also hot-add or remove Colab tunnel nodes while the pool router is running via `/v1/admin/backends`:
+
+```sh
+curl -X POST http://127.0.0.1:18080/v1/admin/backends \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: <ADMIN_KEY>" \
+  -d '{"id":"qwen4-l4-3","base_url":"https://xxxx.trycloudflare.com","api_key":"<NODE_KEY>","max_inflight":4}'
+```
+
+## Step 4: Monitor or stop billing
 
 ```sh
 make colab-status
-```
-
-Verify from any external client using the printed `OpenAI Base URL` and `API Key`:
-
-```sh
-curl -sS "https://<tunnel>.trycloudflare.com/v1/chat/completions" \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer <API_KEY>" \
-  -d '{
-    "model": "Qwen4-35B-A3B",
-    "messages": [{"role": "user", "content": "Reply with READY."}],
-    "max_tokens": 32
-  }'
-```
-
-Unauthenticated requests without `Authorization: Bearer <API_KEY>` (or `x-api-key: <API_KEY>`) receive `HTTP 401`.
-
-## Step 3: Edit or rotate the API key in place
-
-Edit `data/colab/api_key.txt` (or pass a new key directly) and reload `basalt serve` without restarting the Colab VM or changing the active Cloudflare Tunnel URL:
-
-```sh
-bash scripts/colab-l4-service.sh rotate-key "sk-new-shared-key"
-```
-
-Pass `--random` to mint a fresh random key:
-
-```sh
-bash scripts/colab-l4-service.sh rotate-key --random
-```
-
-## Step 4: Inspect logs or stop billing
-
-```sh
-# View recent basalt serve telemetry and cloudflared logs
 make colab-logs
-
-# Stop the Colab L4 VM and end compute-unit billing
-make colab-down
+bash scripts/colab-l4-service.sh down --all
 ```

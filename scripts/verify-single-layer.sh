@@ -32,29 +32,37 @@ if [[ "${REQUIRE_CUDA}" != "NVIDIA_REQUIRE_CUDA=cuda>=13.0" ]]; then
 fi
 echo "[verify] PASS: ${REQUIRE_CUDA}"
 
-echo "[verify] running in-container linkage, FFmpeg, profile, and control-plane self-checks..."
+echo "[verify] running in-container C++20 zero-Python linkage, FFmpeg, profile, and gateway self-checks..."
 docker run --rm --platform linux/amd64 --entrypoint /bin/sh "${IMAGE_TAG}" -euc '
     test -x /opt/basalt/bin/basalt
     test -x /opt/basalt/bin/basalt-vision
-    test -x /opt/basalt/.venv/bin/qwen4-ctl
+    test -x /opt/basalt/bin/qwen4-gateway
     test -f /opt/basalt/data/profiles/qwen4exp-40x256.prof
     test -d /usr/local/cuda/compat
 
-    CHECK_LD="/usr/local/cuda/compat:/usr/local/cuda/lib64:/usr/local/cuda/targets/x86_64-linux/lib:${LD_LIBRARY_PATH:-}"
-    if LD_LIBRARY_PATH="${CHECK_LD}" ldd /opt/basalt/bin/basalt | grep -q "not found"; then
-        echo "Missing shared libraries for /opt/basalt/bin/basalt:" >&2
-        LD_LIBRARY_PATH="${CHECK_LD}" ldd /opt/basalt/bin/basalt >&2
+    if command -v python3 >/dev/null 2>&1 || test -d /opt/basalt/.venv || test -d /opt/basalt/serve; then
+        echo "FAIL: Python runtime or serve/ artifacts must not be present in zero-Python runtime image" >&2
         exit 1
     fi
 
-    /opt/basalt/.venv/bin/python -c "
-import ctypes
-for lib in (\"libavformat.so.60\", \"libavcodec.so.60\", \"libavutil.so.58\", \"libswscale.so.7\"):
-    ctypes.CDLL(lib)
-print(\"FFmpeg shared libraries loaded cleanly\")
-"
-    /opt/basalt/.venv/bin/qwen4-ctl render-config --preset l4-24g --include-profile >/tmp/l4.json
-    /opt/basalt/.venv/bin/qwen4-ctl render-config --preset rtx4090-24g --include-profile >/tmp/4090.json
+    CHECK_LD="/usr/local/cuda/compat:/usr/local/cuda/lib64:/usr/local/cuda/targets/x86_64-linux/lib:${LD_LIBRARY_PATH:-}"
+    for bin in /opt/basalt/bin/basalt /opt/basalt/bin/qwen4-gateway; do
+        if LD_LIBRARY_PATH="${CHECK_LD}" ldd "${bin}" | grep -q "not found"; then
+            echo "Missing shared libraries for ${bin}:" >&2
+            LD_LIBRARY_PATH="${CHECK_LD}" ldd "${bin}" >&2
+            exit 1
+        fi
+    done
+
+    for lib in libavformat.so.60 libavcodec.so.60 libavutil.so.58 libswscale.so.7; do
+        if ! ldconfig -p | grep -q "${lib}"; then
+            echo "Missing FFmpeg shared library: ${lib}" >&2
+            exit 1
+        fi
+    done
+
+    /opt/basalt/bin/qwen4-gateway render-args --preset l4-24g >/tmp/l4.json
+    /opt/basalt/bin/qwen4-gateway render-args --preset rtx4090-24g >/tmp/4090.json
 '
 
-echo "[verify] ALL CHECKS PASSED for single-layer image ${IMAGE_TAG}"
+echo "[verify] ALL CHECKS PASSED for zero-Python single-layer image ${IMAGE_TAG}"

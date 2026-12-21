@@ -1,0 +1,799 @@
+#include "qwen4/basalt_engine.hpp"
+
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <sstream>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+namespace qwen4 {
+
+namespace {
+
+void close_if_valid(int& fd) {
+    if (fd >= 0) {
+        ::close(fd);
+        fd = -1;
+    }
+}
+
+std::vector<std::string> split_ws(std::string_view line) {
+    std::vector<std::string> out;
+    std::istringstream iss{std::string(line)};
+    for (std::string tok; iss >> tok;) out.push_back(std::move(tok));
+    return out;
+}
+
+}  // namespace
+
+BasaltEngine::BasaltEngine(EngineLaunchOptions options, HardwarePreset preset)
+    : options_(std::move(options)), preset_(std::move(preset)) {}
+
+BasaltEngine::~BasaltEngine() {
+    stop();
+}
+
+bool BasaltEngine::start(std::string* error) {
+    // 1. Validate .basalt pack and load BPE token decoder directly from the pack.
+    try {
+        PackInspection pack = inspect_basalt_pack(options_.model_path);
+        std::string derr;
+        if (!decoder_.load_from_pack(pack, &derr)) {
+            if (error) *error = "Failed to load tokenizer from pack: " + derr;
+            return false;
+        }
+    } catch (const std::exception& exc) {
+        if (error) *error = exc.what();
+        return false;
+    }
+
+    if (options_.parallel_slots > 1) {
+        std::lock_guard<std::mutex> lk(slot_pool_mu_);
+        batch_slots_.clear();
+        for (int i = 0; i < options_.parallel_slots; ++i) {
+            auto s = std::make_shared<PendingSlot>();
+            s->slot_id = i;
+            batch_slots_.push_back(std::move(s));
+        }
+    }
+
+    if (!spawn_child(error)) {
+        return false;
+    }
+
+    std::unique_lock<std::mutex> lk(state_mu_);
+    bool ok = ready_cv_.wait_for(lk, std::chrono::seconds(900), [&] {
+        return ready_ || !alive_ || stopping_;
+    });
+    if (!ok) {
+        lk.unlock();
+        stop();
+        if (error) *error = "Timed out waiting for basalt --serve READY line";
+        return false;
+    }
+    if (!ready_) {
+        std::string reason = start_error_.empty() ? "basalt --serve exited before READY" : start_error_;
+        lk.unlock();
+        stop();
+        if (error) *error = reason;
+        return false;
+    }
+    return true;
+}
+
+bool BasaltEngine::spawn_child(std::string* error) {
+    std::vector<std::string> cli_args;
+    try {
+        cli_args = build_basalt_serve_args(options_, preset_, true);
+    } catch (const std::exception& exc) {
+        if (error) *error = exc.what();
+        return false;
+    }
+
+    int in_pipe[2] = {-1, -1};
+    int out_pipe[2] = {-1, -1};
+    if (::pipe(in_pipe) != 0 || ::pipe(out_pipe) != 0) {
+        close_if_valid(in_pipe[0]);
+        close_if_valid(in_pipe[1]);
+        close_if_valid(out_pipe[0]);
+        close_if_valid(out_pipe[1]);
+        if (error) *error = std::string("pipe() failed: ") + std::strerror(errno);
+        return false;
+    }
+
+    pid_t pid = ::fork();
+    if (pid < 0) {
+        close_if_valid(in_pipe[0]);
+        close_if_valid(in_pipe[1]);
+        close_if_valid(out_pipe[0]);
+        close_if_valid(out_pipe[1]);
+        if (error) *error = std::string("fork() failed: ") + std::strerror(errno);
+        return false;
+    }
+
+    if (pid == 0) {
+        ::dup2(in_pipe[0], STDIN_FILENO);
+        ::dup2(out_pipe[1], STDOUT_FILENO);
+        ::close(in_pipe[0]);
+        ::close(in_pipe[1]);
+        ::close(out_pipe[0]);
+        ::close(out_pipe[1]);
+
+        std::vector<char*> argv;
+        argv.reserve(cli_args.size() + 2);
+        argv.push_back(const_cast<char*>(options_.basalt_bin.c_str()));
+        for (auto& a : cli_args) argv.push_back(const_cast<char*>(a.c_str()));
+        argv.push_back(nullptr);
+
+        ::execvp(options_.basalt_bin.c_str(), argv.data());
+        std::fprintf(stderr, "[qwen4-gateway] execvp(%s) failed: %s\n",
+                     options_.basalt_bin.c_str(), std::strerror(errno));
+        ::_exit(127);
+    }
+
+    ::close(in_pipe[0]);
+    ::close(out_pipe[1]);
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        child_pid_ = static_cast<int>(pid);
+        stdin_fd_ = in_pipe[1];
+        stdout_fd_ = out_pipe[0];
+        stopping_ = false;
+        ready_ = false;
+        alive_ = true;
+        start_error_.clear();
+    }
+
+    reader_thread_ = std::thread(&BasaltEngine::reader_loop, this);
+    return true;
+}
+
+void BasaltEngine::stop() {
+    int pid_to_wait = -1;
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        if (stopping_ && child_pid_ < 0 && !reader_thread_.joinable()) return;
+        stopping_ = true;
+        pid_to_wait = child_pid_;
+    }
+
+    if (stdin_fd_ >= 0) {
+        write_line("QUIT\n");
+        std::lock_guard<std::mutex> wlk(write_mu_);
+        close_if_valid(stdin_fd_);
+    }
+
+    if (pid_to_wait > 0) {
+        bool exited = false;
+        for (int i = 0; i < 40; ++i) {
+            int status = 0;
+            pid_t r = ::waitpid(pid_to_wait, &status, WNOHANG);
+            if (r == pid_to_wait || r < 0) {
+                exited = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        if (!exited) {
+            ::kill(pid_to_wait, SIGTERM);
+            for (int i = 0; i < 20; ++i) {
+                int status = 0;
+                if (::waitpid(pid_to_wait, &status, WNOHANG) != 0) {
+                    exited = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        }
+        if (!exited) {
+            ::kill(pid_to_wait, SIGKILL);
+            int status = 0;
+            ::waitpid(pid_to_wait, &status, 0);
+        }
+    }
+
+    if (reader_thread_.joinable()) {
+        reader_thread_.join();
+    }
+
+    std::lock_guard<std::mutex> lk(state_mu_);
+    close_if_valid(stdout_fd_);
+    child_pid_ = -1;
+    alive_ = false;
+    ready_ = false;
+    ready_cv_.notify_all();
+}
+
+bool BasaltEngine::write_all(const void* data, size_t len) {
+    const char* p = static_cast<const char*>(data);
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = ::write(stdin_fd_, p + sent, len - sent);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool BasaltEngine::write_line(std::string_view line) {
+    std::lock_guard<std::mutex> lk(write_mu_);
+    if (stdin_fd_ < 0) return false;
+    return write_all(line.data(), line.size());
+}
+
+void BasaltEngine::fail_all_pending(const std::string& reason) {
+    std::shared_ptr<PendingSlot> solo;
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        solo = active_solo_;
+        active_solo_.reset();
+    }
+    if (solo) {
+        std::lock_guard<std::mutex> slk(solo->mu);
+        solo->result.ok = false;
+        solo->result.error = reason;
+        solo->result.finish_reason = "error";
+        solo->done = true;
+        solo->cv.notify_all();
+    }
+    {
+        std::lock_guard<std::mutex> plk(slot_pool_mu_);
+        for (auto& s : batch_slots_) {
+            if (!s) continue;
+            std::lock_guard<std::mutex> slk(s->mu);
+            if (s->active && !s->done) {
+                s->result.ok = false;
+                s->result.error = reason;
+                s->result.finish_reason = "error";
+                s->done = true;
+                s->cv.notify_all();
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> rlk(prompt_rpc_mu_);
+        if (prompt_rpc_waiting_) {
+            prompt_rpc_error_ = reason;
+            prompt_rpc_tokens_ = -1;
+            prompt_rpc_ready_ = true;
+            prompt_rpc_cv_.notify_all();
+        }
+    }
+}
+
+void BasaltEngine::reader_loop() {
+    std::string buf;
+    char chunk[8192];
+    for (;;) {
+        ssize_t n = ::read(stdout_fd_, chunk, sizeof(chunk));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        buf.append(chunk, static_cast<size_t>(n));
+        for (;;) {
+            size_t nl = buf.find('\n');
+            if (nl == std::string::npos) break;
+            std::string line = buf.substr(0, nl);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            buf.erase(0, nl + 1);
+            handle_stdout_line(line);
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        alive_ = false;
+        ready_ = false;
+        if (start_error_.empty()) start_error_ = "basalt engine stdout closed unexpectedly";
+        ready_cv_.notify_all();
+    }
+    fail_all_pending("basalt engine process terminated");
+}
+
+void BasaltEngine::handle_stdout_line(const std::string& line) {
+    if (line.empty()) return;
+
+    if (line.rfind("INFO ", 0) == 0) {
+        auto parts = split_ws(line);
+        std::lock_guard<std::mutex> lk(state_mu_);
+        for (size_t i = 1; i < parts.size(); ++i) {
+            auto eq = parts[i].find('=');
+            if (eq == std::string::npos) continue;
+            std::string k = parts[i].substr(0, eq);
+            std::string v = parts[i].substr(eq + 1);
+            if (k == "text_prompt") {
+                supports_text_prompt_ = (v == "1");
+            } else if (k == "commit") {
+                engine_commit_ = v;
+            } else if (k == "eos_ids") {
+                eos_ids_.clear();
+                std::istringstream iss(v);
+                std::string tok;
+                while (std::getline(iss, tok, ',')) {
+                    if (!tok.empty()) eos_ids_.push_back(std::strtoll(tok.c_str(), nullptr, 10));
+                }
+            }
+        }
+        return;
+    }
+
+    if (line.rfind("READY", 0) == 0) {
+        auto parts = split_ws(line);
+        std::lock_guard<std::mutex> lk(state_mu_);
+        if (parts.size() >= 2) {
+            max_context_ = std::strtoll(parts[1].c_str(), nullptr, 10);
+        }
+        ready_ = true;
+        ready_cv_.notify_all();
+        return;
+    }
+
+    if (line.rfind("PROMPT ", 0) == 0) {
+        auto parts = split_ws(line);
+        std::lock_guard<std::mutex> lk(prompt_rpc_mu_);
+        if (parts.size() >= 3 && parts[1] == "ERR") {
+            prompt_rpc_error_ = line.substr(11);
+            prompt_rpc_tokens_ = -1;
+        } else if (parts.size() >= 3) {
+            prompt_rpc_handle_ = std::strtoull(parts[1].c_str(), nullptr, 10);
+            prompt_rpc_tokens_ = std::strtoll(parts[2].c_str(), nullptr, 10);
+            prompt_rpc_error_.clear();
+        }
+        prompt_rpc_ready_ = true;
+        prompt_rpc_cv_.notify_all();
+        return;
+    }
+
+    if (line.rfind("PT ", 0) == 0) {
+        auto parts = split_ws(line);
+        if (parts.size() >= 2) {
+            int64_t pt = std::strtoll(parts[1].c_str(), nullptr, 10);
+            std::shared_ptr<PendingSlot> solo;
+            {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                solo = active_solo_;
+            }
+            if (solo) {
+                std::lock_guard<std::mutex> slk(solo->mu);
+                solo->prompt_tokens = pt;
+                solo->has_prompt_count = true;
+                solo->cv.notify_all();
+            }
+        }
+        return;
+    }
+
+    if (line.rfind("T ", 0) == 0) {
+        int32_t tid = static_cast<int32_t>(std::strtol(line.c_str() + 2, nullptr, 10));
+        std::shared_ptr<PendingSlot> solo;
+        {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            solo = active_solo_;
+        }
+        if (solo) {
+            std::lock_guard<std::mutex> slk(solo->mu);
+            solo->tokens.push_back(tid);
+            solo->cv.notify_all();
+        }
+        return;
+    }
+
+    if (line.rfind("DONE ", 0) == 0) {
+        // DONE <generated> <prompt> <prompt_ms> <decode_ms> <finish> <draft_acc> <draft_off> <reused> ...
+        auto parts = split_ws(line);
+        std::shared_ptr<PendingSlot> solo;
+        {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            solo = active_solo_;
+            if (solo && solo->slot_id < 0) {
+                active_solo_.reset();
+            }
+        }
+        if (solo) {
+            std::lock_guard<std::mutex> slk(solo->mu);
+            if (parts.size() >= 9) {
+                solo->result.output_tokens = std::strtoll(parts[1].c_str(), nullptr, 10);
+                solo->result.prompt_tokens = std::strtoll(parts[2].c_str(), nullptr, 10);
+                solo->result.prompt_ms = std::strtod(parts[3].c_str(), nullptr);
+                solo->result.decode_ms = std::strtod(parts[4].c_str(), nullptr);
+                solo->result.finish_reason = parts[5];
+                solo->result.draft_accepted = std::strtoll(parts[6].c_str(), nullptr, 10);
+                solo->result.draft_offered = std::strtoll(parts[7].c_str(), nullptr, 10);
+                solo->result.reused_tokens = std::strtoll(parts[8].c_str(), nullptr, 10);
+                if (parts.size() >= 17) {
+                    solo->result.windows = std::strtoll(parts[16].c_str(), nullptr, 10);
+                }
+            }
+            if (!solo->has_prompt_count && solo->result.prompt_tokens > 0) {
+                solo->prompt_tokens = solo->result.prompt_tokens;
+                solo->has_prompt_count = true;
+            }
+            if (solo->slot_id < 0) {
+                solo->result.ok = true;
+                solo->done = true;
+            }
+            solo->cv.notify_all();
+        }
+        return;
+    }
+
+    if (line.rfind("BADM ", 0) == 0) {
+        auto parts = split_ws(line);
+        if (parts.size() >= 3) {
+            int slot_idx = std::atoi(parts[1].c_str());
+            int cont = std::atoi(parts[2].c_str());
+            std::shared_ptr<PendingSlot> solo;
+            {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                solo = active_solo_;
+                active_solo_.reset();
+            }
+            if (solo && solo->slot_id == slot_idx) {
+                std::lock_guard<std::mutex> slk(solo->mu);
+                if (cont == 0) {
+                    solo->result.ok = true;
+                    solo->done = true;
+                }
+                solo->cv.notify_all();
+            }
+        }
+        return;
+    }
+
+    if (line.rfind("BT ", 0) == 0) {
+        auto parts = split_ws(line);
+        if (parts.size() >= 3) {
+            int slot_idx = std::atoi(parts[1].c_str());
+            int32_t tid = static_cast<int32_t>(std::strtol(parts[2].c_str(), nullptr, 10));
+            std::shared_ptr<PendingSlot> s;
+            {
+                std::lock_guard<std::mutex> plk(slot_pool_mu_);
+                if (slot_idx >= 0 && static_cast<size_t>(slot_idx) < batch_slots_.size()) {
+                    s = batch_slots_[static_cast<size_t>(slot_idx)];
+                }
+            }
+            if (s) {
+                std::lock_guard<std::mutex> slk(s->mu);
+                s->tokens.push_back(tid);
+                s->cv.notify_all();
+            }
+        }
+        return;
+    }
+
+    if (line.rfind("BDONE ", 0) == 0) {
+        // BDONE <slot> <n> <finish> <ms> [<draft_acc> <draft_off> [<windows>]]
+        auto parts = split_ws(line);
+        if (parts.size() >= 5) {
+            int slot_idx = std::atoi(parts[1].c_str());
+            std::shared_ptr<PendingSlot> s;
+            {
+                std::lock_guard<std::mutex> plk(slot_pool_mu_);
+                if (slot_idx >= 0 && static_cast<size_t>(slot_idx) < batch_slots_.size()) {
+                    s = batch_slots_[static_cast<size_t>(slot_idx)];
+                }
+            }
+            if (s) {
+                std::lock_guard<std::mutex> slk(s->mu);
+                s->result.output_tokens = std::strtoll(parts[2].c_str(), nullptr, 10);
+                s->result.finish_reason = parts[3];
+                s->result.decode_ms = std::strtod(parts[4].c_str(), nullptr);
+                if (parts.size() >= 7) {
+                    s->result.draft_accepted = std::strtoll(parts[5].c_str(), nullptr, 10);
+                    s->result.draft_offered = std::strtoll(parts[6].c_str(), nullptr, 10);
+                }
+                if (parts.size() >= 8) {
+                    s->result.windows = std::strtoll(parts[7].c_str(), nullptr, 10);
+                }
+                s->result.ok = true;
+                s->done = true;
+                s->cv.notify_all();
+            }
+        }
+        return;
+    }
+
+    if (line.rfind("ERR", 0) == 0) {
+        std::string msg = line.size() > 4 ? line.substr(4) : line;
+        std::shared_ptr<PendingSlot> solo;
+        {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            if (!ready_) {
+                start_error_ = msg;
+                ready_cv_.notify_all();
+            }
+            solo = active_solo_;
+            active_solo_.reset();
+        }
+        if (solo) {
+            std::lock_guard<std::mutex> slk(solo->mu);
+            solo->result.ok = false;
+            solo->result.error = msg;
+            solo->result.finish_reason = "error";
+            solo->done = true;
+            solo->cv.notify_all();
+        }
+        return;
+    }
+}
+
+GenerationResult BasaltEngine::generate(
+    const GenerationRequest& req,
+    const std::function<bool(std::string_view)>& on_token_text,
+    const std::function<void(int64_t prompt_tokens)>& on_prompt_counted,
+    const std::function<void()>& on_heartbeat) {
+    GenerationResult err_res;
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        if (!ready_ || !alive_) {
+            err_res.error = "Basalt engine is not ready";
+            return err_res;
+        }
+    }
+
+    ++total_requests_;
+    ++inflight_requests_;
+    struct InflightGuard {
+        std::atomic<int64_t>& counter;
+        ~InflightGuard() { --counter; }
+    } ig{inflight_requests_};
+
+    std::shared_ptr<PendingSlot> slot;
+    std::unique_lock<std::mutex> solo_lock;
+
+    const bool use_batch = options_.parallel_slots > 1;
+    if (use_batch) {
+        std::unique_lock<std::mutex> plk(slot_pool_mu_);
+        slot_pool_cv_.wait(plk, [&] {
+            for (const auto& s : batch_slots_) {
+                if (!s->active) return true;
+            }
+            return false;
+        });
+        for (const auto& s : batch_slots_) {
+            if (!s->active) {
+                s->active = true;
+                s->done = false;
+                s->cancelled.store(false);
+                s->tokens.clear();
+                s->has_prompt_count = false;
+                s->prompt_tokens = 0;
+                s->result = GenerationResult{};
+                slot = s;
+                break;
+            }
+        }
+    } else {
+        solo_lock = std::unique_lock<std::mutex>(solo_mu_);
+        slot = std::make_shared<PendingSlot>();
+        slot->slot_id = -1;
+        slot->active = true;
+    }
+
+    auto release_batch_slot = [&] {
+        if (use_batch && slot) {
+            std::lock_guard<std::mutex> plk(slot_pool_mu_);
+            slot->active = false;
+            slot_pool_cv_.notify_one();
+        }
+    };
+
+    // Build GENT or BGENT command header
+    std::ostringstream hdr;
+    if (use_batch) {
+        hdr << "BGENT " << slot->slot_id << " " << req.max_new_tokens;
+    } else {
+        hdr << "GENT " << req.max_new_tokens;
+    }
+    char num[64];
+    if (req.temperature > 0.0) {
+        std::snprintf(num, sizeof(num), "%.4f", req.temperature);
+        hdr << " temperature=" << num;
+    }
+    if (req.top_p > 0.0 && req.top_p < 1.0) {
+        std::snprintf(num, sizeof(num), "%.4f", req.top_p);
+        hdr << " top_p=" << num;
+    }
+    if (req.top_k > 0) {
+        hdr << " top_k=" << req.top_k;
+    }
+    if (req.seed.has_value()) {
+        hdr << " seed=" << *req.seed;
+    }
+    if (req.clip_max_new) {
+        hdr << " clip=1";
+    }
+    hdr << " " << req.prompt.size() << "\n";
+    std::string header_line = hdr.str();
+
+    {
+        std::unique_lock<std::mutex> admit_lk;
+        if (use_batch) admit_lk = std::unique_lock<std::mutex>(solo_mu_);
+        {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            active_solo_ = slot;
+        }
+        {
+            std::lock_guard<std::mutex> wlk(write_mu_);
+            if (stdin_fd_ < 0 || !write_all(header_line.data(), header_line.size()) ||
+                !write_all(req.prompt.data(), req.prompt.size())) {
+                {
+                    std::lock_guard<std::mutex> lk(state_mu_);
+                    if (active_solo_ == slot) active_solo_.reset();
+                }
+                release_batch_slot();
+                err_res.error = "Failed writing prompt to basalt engine pipe";
+                return err_res;
+            }
+        }
+        if (use_batch) {
+            // Wait until admission completes (`active_solo_` cleared by BADM or ERR)
+            std::unique_lock<std::mutex> slk(slot->mu);
+            slot->cv.wait(slk, [&] {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                return active_solo_ != slot || slot->done;
+            });
+        }
+    }
+
+    TokenDecoder::StreamDecoder utf8_dec{&decoder_, {}};
+    bool prompt_notified = false;
+    bool stop_sent = false;
+    size_t consumed_idx = 0;
+
+    for (;;) {
+        std::vector<int32_t> batch;
+        bool is_done = false;
+        int64_t pt_val = -1;
+        {
+            std::unique_lock<std::mutex> slk(slot->mu);
+            bool woke = slot->cv.wait_for(slk, std::chrono::seconds(5), [&] {
+                return consumed_idx < slot->tokens.size() ||
+                       (!prompt_notified && slot->has_prompt_count) ||
+                       slot->done;
+            });
+            if (!woke && on_heartbeat) {
+                slk.unlock();
+                on_heartbeat();
+                continue;
+            }
+            if (!prompt_notified && slot->has_prompt_count) {
+                pt_val = slot->prompt_tokens;
+                prompt_notified = true;
+            }
+            if (consumed_idx < slot->tokens.size()) {
+                batch.assign(slot->tokens.begin() + static_cast<std::ptrdiff_t>(consumed_idx), slot->tokens.end());
+                consumed_idx = slot->tokens.size();
+            }
+            is_done = slot->done;
+        }
+
+        if (pt_val >= 0 && on_prompt_counted) {
+            on_prompt_counted(pt_val);
+        }
+
+        for (int32_t tid : batch) {
+            std::string piece = utf8_dec.push_token(tid);
+            if (!piece.empty() && on_token_text && !stop_sent) {
+                if (!on_token_text(piece)) {
+                    stop_sent = true;
+                    slot->cancelled.store(true);
+                    if (use_batch) {
+                        write_line("BSTOP " + std::to_string(slot->slot_id) + "\n");
+                    } else {
+                        write_line("STOP\n");
+                    }
+                }
+            }
+        }
+
+        if (is_done) break;
+    }
+
+    std::string tail = utf8_dec.flush();
+    if (!tail.empty() && on_token_text && !stop_sent) {
+        on_token_text(tail);
+    }
+
+    GenerationResult final_res;
+    {
+        std::lock_guard<std::mutex> slk(slot->mu);
+        final_res = slot->result;
+    }
+    release_batch_slot();
+
+    if (final_res.ok) {
+        total_prompt_tokens_ += final_res.prompt_tokens;
+        total_reused_tokens_ += final_res.reused_tokens;
+        total_output_tokens_ += final_res.output_tokens;
+        int64_t fresh = std::max<int64_t>(0, final_res.prompt_tokens - final_res.reused_tokens);
+        std::lock_guard<std::mutex> lk(state_mu_);
+        if (final_res.prompt_ms > 0.0 && fresh > 0) {
+            last_prefill_tps_ = 1000.0 * static_cast<double>(fresh) / final_res.prompt_ms;
+        }
+        if (final_res.decode_ms > 0.0 && final_res.output_tokens > 0) {
+            last_decode_tps_ = 1000.0 * static_cast<double>(final_res.output_tokens) / final_res.decode_ms;
+        }
+    }
+    return final_res;
+}
+
+int64_t BasaltEngine::count_tokens(std::string_view prompt, std::string* error) {
+    bool can_rpc = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        can_rpc = ready_ && alive_ && supports_text_prompt_;
+    }
+    if (!can_rpc) {
+        return std::max<int64_t>(1, static_cast<int64_t>(prompt.size() / 4));
+    }
+
+    std::unique_lock<std::mutex> rlk(prompt_rpc_mu_);
+    prompt_rpc_cv_.wait(rlk, [&] { return !prompt_rpc_waiting_; });
+    prompt_rpc_waiting_ = true;
+    prompt_rpc_ready_ = false;
+    prompt_rpc_handle_ = 0;
+    prompt_rpc_tokens_ = -1;
+    prompt_rpc_error_.clear();
+
+    std::string header = "PROMPT " + std::to_string(prompt.size()) + "\n";
+    {
+        std::lock_guard<std::mutex> wlk(write_mu_);
+        if (stdin_fd_ < 0 || !write_all(header.data(), header.size()) ||
+            !write_all(prompt.data(), prompt.size())) {
+            prompt_rpc_waiting_ = false;
+            prompt_rpc_cv_.notify_one();
+            if (error) *error = "Failed writing PROMPT command";
+            return std::max<int64_t>(1, static_cast<int64_t>(prompt.size() / 4));
+        }
+    }
+
+    bool woke = prompt_rpc_cv_.wait_for(rlk, std::chrono::seconds(30), [&] { return prompt_rpc_ready_; });
+    uint64_t handle = prompt_rpc_handle_;
+    int64_t count = prompt_rpc_tokens_;
+    std::string err = prompt_rpc_error_;
+    prompt_rpc_waiting_ = false;
+    prompt_rpc_cv_.notify_one();
+    rlk.unlock();
+
+    if (woke && handle > 0) {
+        write_line("PFREE " + std::to_string(handle) + "\n");
+    }
+    if (!woke || count < 0) {
+        if (error && !err.empty()) *error = err;
+        return std::max<int64_t>(1, static_cast<int64_t>(prompt.size() / 4));
+    }
+    return count;
+}
+
+EngineStats BasaltEngine::stats() const {
+    EngineStats s;
+    std::lock_guard<std::mutex> lk(state_mu_);
+    s.alive = alive_;
+    s.ready = ready_;
+    s.max_context = max_context_;
+    s.total_requests = total_requests_.load();
+    s.inflight_requests = inflight_requests_.load();
+    s.total_prompt_tokens = total_prompt_tokens_.load();
+    s.total_reused_tokens = total_reused_tokens_.load();
+    s.total_output_tokens = total_output_tokens_.load();
+    s.last_prefill_tps = last_prefill_tps_;
+    s.last_decode_tps = last_decode_tps_;
+    s.engine_commit = engine_commit_;
+    s.parallel_slots = options_.parallel_slots;
+    return s;
+}
+
+}  // namespace qwen4

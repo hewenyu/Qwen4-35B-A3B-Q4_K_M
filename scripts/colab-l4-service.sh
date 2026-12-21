@@ -12,10 +12,13 @@ fi
 COLAB_BIN="${COLAB_BIN:-colab}"
 COLAB_DATA_DIR="${COLAB_DATA_DIR:-${REPO_ROOT}/data/colab}"
 COLAB_STATE_FILE="${COLAB_STATE_FILE:-${COLAB_DATA_DIR}/sessions.json}"
-API_KEY_FILE="${COLAB_API_KEY_FILE:-${COLAB_DATA_DIR}/api_key.txt}"
-ENDPOINT_FILE="${COLAB_ENDPOINT_FILE:-${COLAB_DATA_DIR}/endpoint.json}"
+COLAB_ENDPOINTS_DIR="${COLAB_DATA_DIR}/endpoints"
+POOL_STATE_FILE="${QWEN4_POOL_FILE:-${COLAB_DATA_DIR}/pool.json}"
+KEYS_FILE="${QWEN4_KEYS_FILE:-${COLAB_DATA_DIR}/keys.json}"
+NODE_KEY_FILE="${COLAB_NODE_KEY_FILE:-${COLAB_DATA_DIR}/node_api_key.txt}"
+GATEWAY_BIN="${QWEN4_GATEWAY_BIN:-${REPO_ROOT}/build/qwen4-gateway}"
 
-COLAB_SESSION="${COLAB_SESSION:-qwen4-basalt-l4}"
+COLAB_SESSION="${COLAB_SESSION:-qwen4-l4-1}"
 COLAB_GPU="${COLAB_GPU:-L4}"
 COLAB_MAX_ASSIGN_ATTEMPTS="${COLAB_MAX_ASSIGN_ATTEMPTS:-12}"
 COLAB_MOUNT_DRIVE="${COLAB_MOUNT_DRIVE:-true}"
@@ -26,13 +29,30 @@ GHCR_REPO="${QWEN4_GHCR_REPO:-hewenyu/qwen4-35b-a3b-q4_k_m}"
 GHCR_TAG="${QWEN4_GHCR_TAG:-sm89}"
 BASALT_PORT="${BASALT_PORT:-18080}"
 BASALT_MAX_CONTEXT="${BASALT_MAX_CONTEXT:-262144}"
-BASALT_DOWNLOAD_SOURCE="${BASALT_DOWNLOAD_SOURCE:-auto}"
+BASALT_PARALLEL="${BASALT_PARALLEL:-1}"
+BASALT_KV="${BASALT_KV:-}"
 BASALT_REASONING_EFFORT="${BASALT_REASONING_EFFORT:-}"
+BASALT_PACK_URL="${BASALT_PACK_URL:-}"
 CF_TUNNEL_TOKEN="${CF_TUNNEL_TOKEN:-}"
 CF_PUBLIC_URL="${CF_PUBLIC_URL:-}"
 
-mkdir -p "${COLAB_DATA_DIR}"
+mkdir -p "${COLAB_DATA_DIR}" "${COLAB_ENDPOINTS_DIR}"
 chmod 700 "${COLAB_DATA_DIR}"
+
+require_tool() {
+    if ! command -v "$1" >/dev/null 2>&1; then
+        echo "[colab-cpp] ERROR: required tool '$1' not found in PATH." >&2
+        exit 1
+    fi
+}
+
+ensure_local_gateway() {
+    if [[ ! -x "${GATEWAY_BIN}" ]]; then
+        echo "[colab-cpp] Building local C++20 qwen4-gateway binary..."
+        cmake -S "${REPO_ROOT}" -B "${REPO_ROOT}/build" -DCMAKE_BUILD_TYPE=Release >/dev/null
+        cmake --build "${REPO_ROOT}/build" -j4 >/dev/null
+    fi
+}
 
 colab_cmd() {
     if [[ -n "${COLAB_AUTH:-}" ]]; then
@@ -42,977 +62,473 @@ colab_cmd() {
     fi
 }
 
-usage() {
-    cat <<EOF
-Usage: bash scripts/colab-l4-service.sh <command> [options]
-
-Commands:
-  up [--api-key KEY] [--drive-dir PATH] [--no-drive] [--tunnel-token TOKEN] [--public-url URL]
-      Allocate or reuse an isolated Google Colab NVIDIA L4 (24 GB) session,
-      mount Google Drive and persist artifacts in a dedicated folder
-      (default: ${COLAB_DRIVE_DIR}), extract the prebuilt single-layer
-      Basalt-Ada sm_89 runtime from GHCR, preload all 10,240 experts (256K context),
-      enforce Bearer / x-api-key authentication, and expose an HTTPS Cloudflare Tunnel.
-
-  status
-      Show live GPU VRAM, engine health, public Cloudflare Tunnel URL, and API key.
-
-  rotate-key [NEW_KEY | --random]
-      Apply a new API key (from argument, edited ${API_KEY_FILE}, or --random)
-      and reload basalt serve in place while keeping the existing tunnel URL alive.
-
-  logs
-      Show recent basalt serve and cloudflared logs from the Colab L4 VM.
-
-  url
-      Print the Google Colab browser notebook URL for the active session.
-
-  down
-      Sync learned expert profile back to Google Drive (if mounted), terminate
-      the '${COLAB_SESSION}' Colab session, and stop compute-unit billing.
-
-Key paths:
-  Google Drive dedicated dir : ${COLAB_DRIVE_DIR}
-  Local API key file         : ${API_KEY_FILE}
-  Local endpoint card        : ${ENDPOINT_FILE}
-  Local session state        : ${COLAB_STATE_FILE}
-EOF
+# Execute a pure bash script inside Colab VM (Colab's Jupyter protocol only accepts cell code,
+# so we decode and exec our pure bash script immediately with zero Python serving logic).
+colab_run_bash() {
+    local session="$1"
+    local bash_script_path="$2"
+    local timeout_s="${3:-1800}"
+    local b64
+    b64="$(base64 < "${bash_script_path}" | tr -d '\r\n')"
+    printf 'import base64,subprocess,sys\nopen("/tmp/qwen4_vm.sh","wb").write(base64.b64decode("%s"))\nrc=subprocess.call(["bash","/tmp/qwen4_vm.sh"])\nif rc!=0: sys.exit(rc)\n' "${b64}" \
+        | colab_cmd exec -s "${session}" --timeout "${timeout_s}"
 }
 
-resolve_or_create_api_key() {
+resolve_node_api_key() {
     local cli_key="${1:-}"
     if [[ -n "${cli_key}" ]]; then
-        printf '%s\n' "${cli_key}" > "${API_KEY_FILE}"
-        chmod 600 "${API_KEY_FILE}"
+        printf '%s\n' "${cli_key}" > "${NODE_KEY_FILE}"
+        chmod 600 "${NODE_KEY_FILE}"
         printf '%s' "${cli_key}"
         return
     fi
     if [[ -n "${BASALT_API_KEY:-}" ]]; then
-        printf '%s\n' "${BASALT_API_KEY}" > "${API_KEY_FILE}"
-        chmod 600 "${API_KEY_FILE}"
+        printf '%s\n' "${BASALT_API_KEY}" > "${NODE_KEY_FILE}"
+        chmod 600 "${NODE_KEY_FILE}"
         printf '%s' "${BASALT_API_KEY}"
         return
     fi
-    if [[ -s "${API_KEY_FILE}" ]]; then
+    if [[ -s "${NODE_KEY_FILE}" ]]; then
         local saved
-        saved="$(head -n 1 "${API_KEY_FILE}" | tr -d '\r\n[:space:]')"
+        saved="$(head -n 1 "${NODE_KEY_FILE}" | tr -d '\r\n[:space:]')"
         if [[ -n "${saved}" ]]; then
-            chmod 600 "${API_KEY_FILE}"
+            chmod 600 "${NODE_KEY_FILE}"
             printf '%s' "${saved}"
             return
         fi
     fi
-    local generated
-    generated="$(python3 -c 'import secrets; print("sk-qwen4-" + secrets.token_urlsafe(24))')"
-    printf '%s\n' "${generated}" > "${API_KEY_FILE}"
-    chmod 600 "${API_KEY_FILE}"
+    local generated="sk-ant-qwen4-$(openssl rand -hex 20)"
+    printf '%s\n' "${generated}" > "${NODE_KEY_FILE}"
+    chmod 600 "${NODE_KEY_FILE}"
     printf '%s' "${generated}"
 }
 
 ensure_colab_session() {
-    if ! command -v "${COLAB_BIN}" >/dev/null 2>&1; then
-        echo "[colab-l4] ERROR: '${COLAB_BIN}' CLI not found. Install with: uv tool install google-colab-cli" >&2
-        exit 1
-    fi
+    local session="$1"
+    require_tool "${COLAB_BIN}"
 
-    if colab_cmd status -s "${COLAB_SESSION}" >/dev/null 2>&1; then
-        if echo "print('SESSION_OK')" | colab_cmd exec -s "${COLAB_SESSION}" --timeout 45 2>/dev/null | grep -q "SESSION_OK"; then
-            echo "[colab-l4] Reusing live Colab session '${COLAB_SESSION}'"
-            sleep 2
+    if colab_cmd status -s "${session}" >/dev/null 2>&1; then
+        if printf 'print("SESSION_OK")\n' | colab_cmd exec -s "${session}" --timeout 45 2>/dev/null | grep -q "SESSION_OK"; then
+            echo "[colab-cpp] Reusing live Colab L4 session '${session}'"
             return
         fi
-        echo "[colab-l4] Kernel connection stale; restarting kernel on existing VM '${COLAB_SESSION}'..."
-        if colab_cmd restart-kernel -s "${COLAB_SESSION}" >/dev/null 2>&1; then
-            sleep 3
-            if echo "print('SESSION_OK')" | colab_cmd exec -s "${COLAB_SESSION}" --timeout 45 2>/dev/null | grep -q "SESSION_OK"; then
-                echo "[colab-l4] Reattached to existing Colab VM '${COLAB_SESSION}'"
-                sleep 2
-                return
-            fi
+        echo "[colab-cpp] Kernel stale; restarting kernel on '${session}'..."
+        colab_cmd restart-kernel -s "${session}" >/dev/null 2>&1 || true
+        sleep 3
+        if printf 'print("SESSION_OK")\n' | colab_cmd exec -s "${session}" --timeout 45 2>/dev/null | grep -q "SESSION_OK"; then
+            return
         fi
-        echo "[colab-l4] Cleaning unreachable handle for '${COLAB_SESSION}'..."
-        colab_cmd stop -s "${COLAB_SESSION}" >/dev/null 2>&1 || rm -f "${COLAB_STATE_FILE}"
+        colab_cmd stop -s "${session}" >/dev/null 2>&1 || true
     fi
 
     local attempt=1
     while [[ "${attempt}" -le "${COLAB_MAX_ASSIGN_ATTEMPTS}" ]]; do
-        echo "[colab-l4] Provisioning Google Colab ${COLAB_GPU} session '${COLAB_SESSION}' (attempt ${attempt}/${COLAB_MAX_ASSIGN_ATTEMPTS})..."
-        if COLAB_CLI_ASSIGN_RETRIES=0 colab_cmd new -s "${COLAB_SESSION}" --gpu "${COLAB_GPU}"; then
+        echo "[colab-cpp] Provisioning Google Colab ${COLAB_GPU} session '${session}' (attempt ${attempt}/${COLAB_MAX_ASSIGN_ATTEMPTS})..."
+        if COLAB_CLI_ASSIGN_RETRIES=0 colab_cmd new -s "${session}" --gpu "${COLAB_GPU}"; then
             sleep 2
             return
         fi
         if [[ "${attempt}" -lt "${COLAB_MAX_ASSIGN_ATTEMPTS}" ]]; then
-            echo "[colab-l4] Colab ${COLAB_GPU} zone temporarily busy (503); hopping zone with a fresh UUID in 4s..."
+            echo "[colab-cpp] Colab ${COLAB_GPU} pool busy; retrying in 4s..."
             sleep 4
         fi
         attempt=$((attempt + 1))
     done
 
-    echo "[colab-l4] ERROR: Google Colab ${COLAB_GPU} pool remained unavailable after ${COLAB_MAX_ASSIGN_ATTEMPTS} attempts." >&2
+    echo "[colab-cpp] ERROR: Colab ${COLAB_GPU} unavailable after ${COLAB_MAX_ASSIGN_ATTEMPTS} attempts." >&2
     exit 1
-}
-
-colab_python() {
-    local colab_exe
-    colab_exe="$(command -v "${COLAB_BIN}")"
-    local resolved_exe
-    resolved_exe="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${colab_exe}")"
-    local sibling_py
-    sibling_py="$(cd "$(dirname "${resolved_exe}")" && pwd)/python"
-    if [[ -x "${sibling_py}" ]]; then
-        "${sibling_py}" "$@"
-    else
-        python3 "$@"
-    fi
-}
-
-is_drive_mounted_on_vm() {
-    local probe_out=""
-    probe_out="$(
-        echo "import os; print('DRIVE_READY' if os.path.isdir('${COLAB_DRIVE_MOUNTPOINT}/MyDrive') else 'DRIVE_MISSING')" \
-            | colab_cmd exec -s "${COLAB_SESSION}" --timeout 30 2>/dev/null || true
-    )"
-    printf '%s' "${probe_out}" | grep -q "DRIVE_READY"
-}
-
-preauthorize_colab_drive() {
-    COLAB_CFG_IN="${COLAB_STATE_FILE}" COLAB_SESSION_IN="${COLAB_SESSION}" COLAB_AUTH_IN="${COLAB_AUTH:-}" colab_python - <<'PY'
-import json
-import os
-import sys
-import time
-
-from colab_cli.auth import AuthProvider, get_credentials
-from colab_cli.common import state
-from colab_cli.utils import open_url_in_browser
-
-state.config_path = os.environ["COLAB_CFG_IN"]
-auth_in = os.environ.get("COLAB_AUTH_IN", "").strip().lower()
-if auth_in == "adc":
-    state.auth_provider = AuthProvider.ADC
-elif auth_in == "oauth2":
-    state.auth_provider = AuthProvider.OAUTH2
-
-s = state.get_session(os.environ["COLAB_SESSION_IN"])
-creds = get_credentials(state.client_oauth_config, provider=state.auth_provider)
-url = f"{state.client.colab_domain}/tun/m/credentials-propagation/{s.endpoint}"
-params = {
-    "authuser": "0",
-    "authtype": "dfs_ephemeral",
-    "version": "2",
-    "dryrun": "true",
-    "propagate": "true",
-    "record": "false",
-}
-
-
-def check_granted() -> tuple[bool, str]:
-    r_get = creds.request("GET", url, params=params)
-    tok = json.loads(r_get.text.split("\n", 1)[-1]).get("token")
-    r_post = creds.request(
-        "POST",
-        url,
-        params=params,
-        headers={"x-goog-colab-token": tok},
-        files={"file_id": (None, "empty.ipynb")},
-    )
-    body = json.loads(r_post.text.split("\n", 1)[-1])
-    return bool(body.get("success")), str(body.get("unauthorized_redirect_uri") or "")
-
-
-ok, auth_uri = check_granted()
-if ok:
-    sys.exit(0)
-
-print(
-    "\n[colab-l4] Google Drive ephemeral authorization required for this Colab VM.\n"
-    f"Please click Allow in your browser:\n\n{auth_uri}\n",
-    flush=True,
-)
-if open_url_in_browser(auth_uri):
-    print("[colab-l4] Opened Google Drive consent page in your browser; waiting automatically for approval...", flush=True)
-
-deadline = time.time() + 600.0
-while time.time() < deadline:
-    time.sleep(2.5)
-    ok, _ = check_granted()
-    if ok:
-        print("[colab-l4] Google Drive authorization detected! Proceeding with headless mount...", flush=True)
-        sys.exit(0)
-
-print("[colab-l4] ERROR: Timed out waiting for Google Drive authorization.", file=sys.stderr, flush=True)
-sys.exit(1)
-PY
 }
 
 ensure_drive_mounted() {
-    local want_drive="$1"
+    local session="$1"
+    local want_drive="$2"
     if [[ "${want_drive}" != "true" ]]; then
         return
     fi
-
-    if is_drive_mounted_on_vm; then
-        echo "[colab-l4] Google Drive already mounted at ${COLAB_DRIVE_MOUNTPOINT} (dedicated folder: ${COLAB_DRIVE_DIR})"
-        sleep 2
+    if printf 'import os; print("DRIVE_OK" if os.path.isdir("%s/MyDrive") else "DRIVE_NO")\n' "${COLAB_DRIVE_MOUNTPOINT}" \
+        | colab_cmd exec -s "${session}" --timeout 30 2>/dev/null | grep -q "DRIVE_OK"; then
+        echo "[colab-cpp] Google Drive already mounted on '${session}'"
         return
     fi
-
-    echo "[colab-l4] Preparing Google Drive mount at ${COLAB_DRIVE_MOUNTPOINT} (dedicated folder: ${COLAB_DRIVE_DIR})..."
-    preauthorize_colab_drive
-
+    echo "[colab-cpp] Mounting Google Drive on '${session}'..."
     local d_attempt=1
     while [[ "${d_attempt}" -le 3 ]]; do
-        sleep 3
-        if colab_cmd drivemount -s "${COLAB_SESSION}" "${COLAB_DRIVE_MOUNTPOINT}"; then
-            sleep 3
-            if is_drive_mounted_on_vm; then
-                echo "[colab-l4] Verified Google Drive mounted at ${COLAB_DRIVE_MOUNTPOINT}/MyDrive"
-                sleep 2
+        if colab_cmd drivemount -s "${session}" "${COLAB_DRIVE_MOUNTPOINT}"; then
+            sleep 2
+            if printf 'import os; print("DRIVE_OK" if os.path.isdir("%s/MyDrive") else "DRIVE_NO")\n' "${COLAB_DRIVE_MOUNTPOINT}" \
+                | colab_cmd exec -s "${session}" --timeout 30 2>/dev/null | grep -q "DRIVE_OK"; then
                 return
             fi
         fi
-        echo "[colab-l4] Retrying drivemount (attempt ${d_attempt}/3) after resetting kernel channel..."
-        colab_cmd restart-kernel -s "${COLAB_SESSION}" >/dev/null 2>&1 || true
+        colab_cmd restart-kernel -s "${session}" >/dev/null 2>&1 || true
+        sleep 3
         d_attempt=$((d_attempt + 1))
     done
-    echo "[colab-l4] ERROR: Failed to mount Google Drive at ${COLAB_DRIVE_MOUNTPOINT}" >&2
+    echo "[colab-cpp] WARNING: Google Drive mount skipped or requires interactive consent; continuing with local VM SSD." >&2
+}
+
+register_pool_backend() {
+    local session="$1"
+    local public_url="$2"
+    local api_key="$3"
+    local max_inflight="$4"
+    require_tool jq
+
+    local tmp
+    tmp="$(mktemp)"
+    if [[ -s "${POOL_STATE_FILE}" ]]; then
+        jq --arg id "${session}" --arg url "${public_url}" --arg key "${api_key}" --argjson cap "${max_inflight}" '
+            .version = 1
+            | .backends = ((.backends // []) | map(select(.id != $id)) + [{
+                id: $id,
+                base_url: $url,
+                api_key: $key,
+                max_inflight: $cap,
+                weight: 1
+            }])
+        ' "${POOL_STATE_FILE}" > "${tmp}"
+    else
+        jq -n --arg id "${session}" --arg url "${public_url}" --arg key "${api_key}" --argjson cap "${max_inflight}" '{
+            version: 1,
+            backends: [{
+                id: $id,
+                base_url: $url,
+                api_key: $key,
+                max_inflight: $cap,
+                weight: 1
+            }]
+        }' > "${tmp}"
+    fi
+    chmod 600 "${tmp}"
+    mv "${tmp}" "${POOL_STATE_FILE}"
+}
+
+deploy_cpp_node() {
+    local session="$1"
+    local api_key="$2"
+    local parallel="$3"
+    local kv_mode="$4"
+    local tunnel_token="$5"
+    local public_url_override="$6"
+    local use_drive="$7"
+    local drive_dir="$8"
+
+    require_tool jq
+    local cpp_tar_b64
+    cpp_tar_b64="$(COPYFILE_DISABLE=1 tar -czf - -C "${REPO_ROOT}" CMakeLists.txt cpp | base64 | tr -d '\r\n')"
+
+    local vm_script
+    vm_script="$(mktemp "${TMPDIR:-/tmp}/qwen4-vm-boot.XXXXXX.sh")"
+    trap 'rm -f "${vm_script}"' RETURN
+
+    cat > "${vm_script}" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+
+SESSION_NAME="${session}"
+GHCR_REPO="${GHCR_REPO}"
+GHCR_TAG="${GHCR_TAG}"
+PORT="${BASALT_PORT}"
+MAX_CONTEXT="${BASALT_MAX_CONTEXT}"
+PARALLEL="${parallel}"
+KV_MODE="${kv_mode}"
+REASONING_EFFORT="${BASALT_REASONING_EFFORT}"
+PACK_URL="${BASALT_PACK_URL}"
+API_KEY="${api_key}"
+CF_TOKEN="${tunnel_token}"
+PUBLIC_URL_OVERRIDE="${public_url_override}"
+USE_DRIVE="${use_drive}"
+DRIVE_ROOT="${drive_dir}"
+
+MODELS_DIR="/content/models"
+DATA_DIR="/content/data"
+LOG_DIR="\${DATA_DIR}/logs"
+MODEL_PACK="\${MODELS_DIR}/Qwen4-35B-A3B-Q4_K_M.basalt"
+PROFILE_PATH="\${DATA_DIR}/profiles/qwen4exp-40x256.prof"
+KEY_PATH="\${DATA_DIR}/.basalt_api_key"
+GW_PID_FILE="\${DATA_DIR}/qwen4-gateway.pid"
+CF_PID_FILE="\${DATA_DIR}/cloudflared.pid"
+GW_LOG="\${LOG_DIR}/qwen4-gateway.log"
+CF_LOG="\${LOG_DIR}/cloudflared.log"
+
+mkdir -p "\${MODELS_DIR}" "\${DATA_DIR}/profiles" "\${DATA_DIR}/conversations" "\${LOG_DIR}"
+GPU_INFO="\$(nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader)"
+echo "[vm:\${SESSION_NAME}] GPU detected: \${GPU_INFO}"
+
+# 1. Extract C++/CUDA bin/basalt + CUDA 13.5 compat libs from single-layer GHCR image (zero Python!)
+if [[ ! -x /opt/basalt/bin/basalt ]]; then
+    echo "[vm:\${SESSION_NAME}] Extracting C++/CUDA Basalt-Ada runtime from ghcr.io/\${GHCR_REPO}:\${GHCR_TAG}..."
+    TOKEN="\$(curl -fsSL "https://ghcr.io/token?scope=repository:\${GHCR_REPO}:pull" | jq -r '.token')"
+    MANIFEST="\$(curl -fsSL -H "Authorization: Bearer \${TOKEN}" \
+        -H "Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+        "https://ghcr.io/v2/\${GHCR_REPO}/manifests/\${GHCR_TAG}")"
+    DIGEST="\$(printf '%s' "\${MANIFEST}" | jq -r '.layers[0].digest')"
+    curl -fsSL -H "Authorization: Bearer \${TOKEN}" \
+        "https://ghcr.io/v2/\${GHCR_REPO}/blobs/\${DIGEST}" \
+        | tar -xzf - -C / opt/basalt/bin opt/basalt/data/profiles usr/local/cuda-13.5
+    ln -sfn /usr/local/cuda-13.5 /usr/local/cuda
+    printf '/usr/local/cuda-13.5/compat\n/usr/local/cuda-13.5/targets/x86_64-linux/lib\n' > /etc/ld.so.conf.d/00-basalt-cuda135.conf
+    ldconfig
+fi
+
+# 2. Build pure C++20 qwen4-gateway directly on VM if not already bundled in GHCR
+if [[ ! -x /opt/basalt/bin/qwen4-gateway ]]; then
+    echo "[vm:\${SESSION_NAME}] Compiling pure C++20 qwen4-gateway on VM (~4s)..."
+    if ! dpkg -s libcurl4-openssl-dev >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends libcurl4-openssl-dev g++ >/dev/null
+    fi
+    rm -rf /tmp/qwen4-src && mkdir -p /tmp/qwen4-src
+    printf '%s' "${cpp_tar_b64}" | base64 -d | tar -xzf - -C /tmp/qwen4-src
+    g++ -O3 -std=c++20 -pthread -I/tmp/qwen4-src/cpp/include \
+        /tmp/qwen4-src/cpp/src/json.cpp \
+        /tmp/qwen4-src/cpp/src/sha256.cpp \
+        /tmp/qwen4-src/cpp/src/basalt_pack.cpp \
+        /tmp/qwen4-src/cpp/src/presets.cpp \
+        /tmp/qwen4-src/cpp/src/qwen4_protocol.cpp \
+        /tmp/qwen4-src/cpp/src/basalt_engine.cpp \
+        /tmp/qwen4-src/cpp/src/key_store.cpp \
+        /tmp/qwen4-src/cpp/src/pool_router.cpp \
+        /tmp/qwen4-src/cpp/src/http_server.cpp \
+        /tmp/qwen4-src/cpp/src/main.cpp \
+        -lcurl -o /opt/basalt/bin/qwen4-gateway
+    strip --strip-unneeded /opt/basalt/bin/qwen4-gateway || true
+    rm -rf /tmp/qwen4-src
+    echo "[vm:\${SESSION_NAME}] Built /opt/basalt/bin/qwen4-gateway cleanly."
+fi
+
+# 3. Install cloudflared binary if absent
+if [[ ! -x /usr/local/bin/cloudflared ]]; then
+    curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
+        -o /usr/local/bin/cloudflared
+    chmod +x /usr/local/bin/cloudflared
+fi
+
+# 4. Seed hot-expert profile & restore .basalt v2 model pack from Google Drive or BASALT_PACK_URL
+DRIVE_MODELS="\${DRIVE_ROOT}/models"
+DRIVE_PROFILES="\${DRIVE_ROOT}/profiles"
+DRIVE_PACK="\${DRIVE_MODELS}/Qwen4-35B-A3B-Q4_K_M.basalt"
+DRIVE_PROFILE="\${DRIVE_PROFILES}/qwen4exp-40x256.prof"
+DRIVE_STATUS="disabled"
+
+if [[ "\${USE_DRIVE}" == "true" && -d /content/drive/MyDrive ]]; then
+    mkdir -p "\${DRIVE_MODELS}" "\${DRIVE_PROFILES}"
+    if [[ ! -f "\${PROFILE_PATH}" && -f "\${DRIVE_PROFILE}" ]]; then
+        cp -f "\${DRIVE_PROFILE}" "\${PROFILE_PATH}"
+    fi
+fi
+if [[ ! -f "\${PROFILE_PATH}" && -f /opt/basalt/data/profiles/qwen4exp-40x256.prof ]]; then
+    cp -f /opt/basalt/data/profiles/qwen4exp-40x256.prof "\${PROFILE_PATH}"
+fi
+
+if [[ ! -f "\${MODEL_PACK}" ]]; then
+    if [[ "\${USE_DRIVE}" == "true" && -f "\${DRIVE_PACK}" ]]; then
+        echo "[vm:\${SESSION_NAME}] Restoring verified .basalt pack from Google Drive -> local NVMe..."
+        /opt/basalt/bin/qwen4-gateway inspect-pack "\${DRIVE_PACK}" >/dev/null
+        cp "\${DRIVE_PACK}" "\${MODEL_PACK}.partial"
+        mv -f "\${MODEL_PACK}.partial" "\${MODEL_PACK}"
+        DRIVE_STATUS="restored_from_drive"
+    elif [[ -n "\${PACK_URL}" ]]; then
+        echo "[vm:\${SESSION_NAME}] Downloading prebuilt .basalt pack from BASALT_PACK_URL..."
+        curl -fL --retry 5 -C - "\${PACK_URL}" -o "\${MODEL_PACK}.partial"
+        mv -f "\${MODEL_PACK}.partial" "\${MODEL_PACK}"
+        DRIVE_STATUS="downloaded_from_url"
+    else
+        echo "[vm:\${SESSION_NAME}] ERROR: No .basalt pack found at \${MODEL_PACK} or \${DRIVE_PACK}." >&2
+        echo "Place Qwen4-35B-A3B-Q4_K_M.basalt into Google Drive (\${DRIVE_MODELS}) or set BASALT_PACK_URL." >&2
+        exit 1
+    fi
+fi
+
+/opt/basalt/bin/qwen4-gateway inspect-pack "\${MODEL_PACK}" >/dev/null
+echo "[vm:\${SESSION_NAME}] Verified BASALTMF v2 pack cleanly via C++20 inspector."
+
+# 5. Write API key file (0600) and start pure C++20 qwen4-gateway serve
+umask 077
+printf '%s\n' "\${API_KEY}" > "\${KEY_PATH}"
+chmod 600 "\${KEY_PATH}"
+
+if [[ -f "\${GW_PID_FILE}" ]]; then
+    OLD_PID="\$(cat "\${GW_PID_FILE}" || true)"
+    if [[ -n "\${OLD_PID}" ]] && kill -0 "\${OLD_PID}" 2>/dev/null; then
+        kill "\${OLD_PID}" || true
+        sleep 2
+    fi
+fi
+pkill -f '/opt/basalt/bin/qwen4-gateway serve' || true
+pkill -f '/opt/basalt/bin/basalt --serve' || true
+
+export LD_LIBRARY_PATH="/usr/local/cuda-13.5/compat:/usr/local/cuda-13.5/targets/x86_64-linux/lib:\${LD_LIBRARY_PATH:-}"
+export BASALT_MODEL_PATH="\${MODEL_PACK}"
+export BASALT_EXPERT_PROFILE="\${PROFILE_PATH}"
+export BASALT_CONVERSATION_CACHE_DIR="\${DATA_DIR}/conversations"
+export BASALT_MAX_CONTEXT="\${MAX_CONTEXT}"
+export BASALT_PARALLEL="\${PARALLEL}"
+export BASALT_REASONING_EFFORT="\${REASONING_EFFORT}"
+if [[ -n "\${KV_MODE}" ]]; then
+    export BASALT_KV="\${KV_MODE}"
+elif [[ "\${PARALLEL}" -gt 1 ]]; then
+    export BASALT_KV="int8"
+fi
+
+nohup /opt/basalt/bin/qwen4-gateway serve \
+    --host 127.0.0.1 \
+    --port "\${PORT}" \
+    --model "\${MODEL_PACK}" \
+    --basalt-bin /opt/basalt/bin/basalt \
+    --preset l4-24g \
+    --parallel "\${PARALLEL}" \
+    --keys-file "\${DATA_DIR}/keys.json" \
+    --api-key-file "\${KEY_PATH}" \
+    --admin-key "\${API_KEY}" \
+    >"\${GW_LOG}" 2>&1 < /dev/null &
+echo "\$!" > "\${GW_PID_FILE}"
+
+echo "[vm:\${SESSION_NAME}] Waiting for C++20 qwen4-gateway + Basalt-Ada VRAM preload..."
+READY=0
+for i in \$(seq 1 150); do
+    if curl -fsS "http://127.0.0.1:\${PORT}/health" 2>/dev/null | grep -q '"loaded":true'; then
+        READY=1
+        break
+    fi
+    if ! kill -0 "\$(cat "\${GW_PID_FILE}")" 2>/dev/null; then
+        echo "[vm:\${SESSION_NAME}] ERROR: qwen4-gateway exited prematurely:" >&2
+        tail -n 60 "\${GW_LOG}" >&2
+        exit 1
+    fi
+    sleep 2
+done
+if [[ "\${READY}" != "1" ]]; then
+    echo "[vm:\${SESSION_NAME}] ERROR: Timed out waiting for qwen4-gateway /health loaded=true" >&2
+    tail -n 60 "\${GW_LOG}" >&2
     exit 1
-}
+fi
 
-build_payload_b64() {
-    local api_key="$1"
-    local tunnel_token="$2"
-    local public_url_override="$3"
-    local restart_only="$4"
-    local use_drive="$5"
-    local drive_dir="$6"
-    local pkg_tar_b64
-    pkg_tar_b64="$(COPYFILE_DISABLE=1 tar -czf - -C "${REPO_ROOT}/src" qwen4_basalt | base64 | tr -d '\r\n')"
+# 6. Start Cloudflare Tunnel
+TUNNEL_URL=""
+if [[ -f "\${CF_PID_FILE}" ]] && kill -0 "\$(cat "\${CF_PID_FILE}")" 2>/dev/null && [[ -f "\${CF_LOG}" ]]; then
+    TUNNEL_URL="\$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "\${CF_LOG}" | tail -n 1 || true)"
+fi
 
-    P_SESSION="${COLAB_SESSION}" \
-    P_GHCR_REPO="${GHCR_REPO}" \
-    P_GHCR_TAG="${GHCR_TAG}" \
-    P_PORT="${BASALT_PORT}" \
-    P_MAX_CTX="${BASALT_MAX_CONTEXT}" \
-    P_DL_SOURCE="${BASALT_DOWNLOAD_SOURCE}" \
-    P_EFFORT="${BASALT_REASONING_EFFORT}" \
-    P_RESTART="${restart_only}" \
-    P_USE_DRIVE="${use_drive}" \
-    P_DRIVE_DIR="${drive_dir}" \
-    P_API_KEY="${api_key}" \
-    P_CF_TOKEN="${tunnel_token}" \
-    P_PUBLIC_URL="${public_url_override}" \
-    P_HF_TOKEN="${HF_TOKEN:-}" \
-    P_MS_TOKEN="${MODELSCOPE_API_TOKEN:-}" \
-    P_PKG_TAR_B64="${pkg_tar_b64}" \
-    python3 - <<'PY'
-import base64, json, os
-payload = {
-    "session": os.environ["P_SESSION"],
-    "ghcr_repo": os.environ["P_GHCR_REPO"],
-    "ghcr_tag": os.environ["P_GHCR_TAG"],
-    "port": int(os.environ["P_PORT"]),
-    "max_context": int(os.environ["P_MAX_CTX"]),
-    "download_source": os.environ["P_DL_SOURCE"],
-    "reasoning_effort": os.environ["P_EFFORT"],
-    "restart_only": os.environ["P_RESTART"] == "true",
-    "use_drive": os.environ["P_USE_DRIVE"] == "true",
-    "drive_dir": os.environ["P_DRIVE_DIR"],
-    "api_key": os.environ["P_API_KEY"],
-    "cf_token": os.environ["P_CF_TOKEN"],
-    "public_url_override": os.environ["P_PUBLIC_URL"],
-    "hf_token": os.environ["P_HF_TOKEN"],
-    "ms_token": os.environ["P_MS_TOKEN"],
-    "pkg_tar_b64": os.environ["P_PKG_TAR_B64"],
-}
-print(base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii"))
-PY
-}
-
-deploy_on_vm() {
-    local api_key="$1"
-    local tunnel_token="$2"
-    local public_url_override="$3"
-    local restart_only="${4:-false}"
-    local use_drive="${5:-true}"
-    local drive_dir="${6:-${COLAB_DRIVE_DIR}}"
-
-    local payload_b64
-    payload_b64="$(build_payload_b64 "${api_key}" "${tunnel_token}" "${public_url_override}" "${restart_only}" "${use_drive}" "${drive_dir}" | tr -d '\r\n')"
-
-    local remote_script
-    remote_script="$(mktemp "${TMPDIR:-/tmp}/colab-deploy.XXXXXX")"
-    trap 'rm -f "${remote_script}"' RETURN
-
-    cat > "${remote_script}" <<PY
-import base64
-import ctypes
-import io
-import json
-import os
-from pathlib import Path
-import re
-import shutil
-import signal
-import subprocess
-import sys
-import tarfile
-import threading
-import time
-import urllib.request
-
-CFG = json.loads(base64.b64decode("${payload_b64}").decode("utf-8"))
-GHCR_REPO = CFG["ghcr_repo"]
-GHCR_TAG = CFG["ghcr_tag"]
-PORT = int(CFG["port"])
-MAX_CONTEXT = int(CFG["max_context"])
-DOWNLOAD_SOURCE = CFG["download_source"]
-REASONING_EFFORT = CFG["reasoning_effort"]
-RESTART_ONLY = bool(CFG["restart_only"])
-USE_DRIVE = bool(CFG["use_drive"])
-DRIVE_ROOT = Path(CFG["drive_dir"])
-API_KEY = CFG["api_key"]
-CF_TOKEN = CFG["cf_token"]
-HF_TOKEN = CFG["hf_token"]
-MS_TOKEN = CFG["ms_token"]
-PUBLIC_URL_OVERRIDE = CFG["public_url_override"]
-SESSION_NAME = CFG["session"]
-PKG_TAR_B64 = CFG["pkg_tar_b64"]
-
-MODELS_DIR = Path("/content/models")
-DATA_DIR = Path("/content/data")
-LOG_DIR = DATA_DIR / "logs"
-MODEL_PACK = MODELS_DIR / "Qwen4-35B-A3B-Q4_K_M.basalt"
-PROFILE_PATH = DATA_DIR / "profiles" / "qwen4exp-40x256.prof"
-CONFIG_PATH = DATA_DIR / "basalt_config.json"
-KEY_PATH = DATA_DIR / ".basalt_api_key"
-SERVE_PID_FILE = DATA_DIR / "basalt-serve.pid"
-TUNNEL_PID_FILE = DATA_DIR / "cloudflared.pid"
-SERVE_LOG = LOG_DIR / "basalt-serve.log"
-TUNNEL_LOG = LOG_DIR / "cloudflared.log"
-
-DRIVE_MOUNTED = USE_DRIVE and Path("/content/drive/MyDrive").is_dir()
-DRIVE_MODELS_DIR = DRIVE_ROOT / "models"
-DRIVE_PROFILES_DIR = DRIVE_ROOT / "profiles"
-DRIVE_MODEL_PACK = DRIVE_MODELS_DIR / "Qwen4-35B-A3B-Q4_K_M.basalt"
-DRIVE_PROFILE_PATH = DRIVE_PROFILES_DIR / "qwen4exp-40x256.prof"
-
-
-def copy_with_progress(src: Path, dst: Path, *, label: str, drop_dst_cache: bool = False, drop_src_cache: bool = False) -> float:
-    total = src.stat().st_size
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp_dst = dst.with_name(dst.name + ".partial")
-    tmp_dst.unlink(missing_ok=True)
-    t0 = time.time()
-    copied = 0
-    next_report = 2 << 30
-    with src.open("rb") as fsrc, tmp_dst.open("wb") as fdst:
-        while True:
-            buf = fsrc.read(16 << 20)
-            if not buf:
+if [[ -z "\${TUNNEL_URL}" ]]; then
+    pkill -f '/usr/local/bin/cloudflared tunnel' || true
+    rm -f "\${CF_LOG}"
+    if [[ -n "\${CF_TOKEN}" ]]; then
+        nohup /usr/local/bin/cloudflared tunnel --no-autoupdate run --token "\${CF_TOKEN}" \
+            >"\${CF_LOG}" 2>&1 < /dev/null &
+        echo "\$!" > "\${CF_PID_FILE}"
+        sleep 4
+        TUNNEL_URL="\${PUBLIC_URL_OVERRIDE}"
+    else
+        nohup /usr/local/bin/cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:\${PORT}" \
+            >"\${CF_LOG}" 2>&1 < /dev/null &
+        echo "\$!" > "\${CF_PID_FILE}"
+        for i in \$(seq 1 45); do
+            TUNNEL_URL="\$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "\${CF_LOG}" 2>/dev/null | tail -n 1 || true)"
+            if [[ -n "\${TUNNEL_URL}" ]]; then
                 break
-            fdst.write(buf)
-            copied += len(buf)
-            if drop_src_cache and hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
-                try:
-                    os.posix_fadvise(fsrc.fileno(), 0, copied, os.POSIX_FADV_DONTNEED)
-                except OSError:
-                    pass
-            if copied >= next_report or copied == total:
-                dt = max(0.001, time.time() - t0)
-                mbps = (copied / (1024**2)) / dt
-                print(
-                    f"[{label}] {copied / (1024**3):.2f} / {total / (1024**3):.2f} GiB "
-                    f"({copied * 100.0 / total:.1f}%, {mbps:.1f} MiB/s)",
-                    flush=True,
-                )
-                next_report += 4 << 30
-        fdst.flush()
-        os.fsync(fdst.fileno())
-        if drop_dst_cache and hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
-            try:
-                os.posix_fadvise(fdst.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-            except OSError:
-                pass
-    tmp_dst.replace(dst)
-    return time.time() - t0
+            fi
+            sleep 1
+        done
+    fi
+fi
 
+if [[ -z "\${TUNNEL_URL}" ]]; then
+    echo "[vm:\${SESSION_NAME}] ERROR: Failed to obtain Cloudflare Tunnel URL" >&2
+    cat "\${CF_LOG}" >&2
+    exit 1
+fi
 
-def warm_ple_page_cache(pack_path: Path) -> None:
-    total = pack_path.stat().st_size
-    start = min(total, 18 << 30)
-    span = total - start
-    if span <= 0:
-        return
-    t0 = time.time()
-    fd = os.open(str(pack_path), os.O_RDONLY)
-    try:
-        if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_WILLNEED"):
-            try:
-                os.posix_fadvise(fd, start, span, os.POSIX_FADV_WILLNEED)
-            except OSError:
-                pass
-        os.lseek(fd, start, os.SEEK_SET)
-        warmed = 0
-        next_report = 4 << 30
-        while True:
-            chunk = os.read(fd, 16 << 20)
-            if not chunk:
-                break
-            warmed += len(chunk)
-            if warmed >= next_report or warmed == span:
-                print(
-                    f"[ple-warm] {warmed / (1024**3):.2f} / {span / (1024**3):.2f} GiB in RAM page cache",
-                    flush=True,
-                )
-                next_report += 4 << 30
-    finally:
-        os.close(fd)
-    print(f"[vm] Warmed {span / (1024**3):.2f} GiB PLE mmap pages into RAM in {time.time() - t0:.1f}s", flush=True)
+GPU_MEM="\$(nvidia-smi --query-gpu=name,memory.used,memory.total,power.draw --format=csv,noheader)"
+jq -n \
+    --arg session "\${SESSION_NAME}" \
+    --arg url "\${TUNNEL_URL%/}" \
+    --arg gpu "\${GPU_MEM}" \
+    --arg drive "\${DRIVE_STATUS}" \
+    --argjson parallel "\${PARALLEL}" \
+    --argjson ctx "\${MAX_CONTEXT}" \
+    '{
+        session: \$session,
+        anthropic_base_url: \$url,
+        model: "Qwen4-35B-A3B",
+        runtime: "cpp20-zero-python",
+        max_context: \$ctx,
+        parallel_slots: \$parallel,
+        gpu: \$gpu,
+        drive_status: \$drive
+    }' | sed 's/^/ENDPOINT_JSON=/' | tr -d '\n' | sed 's/ENDPOINT_JSON=/\nENDPOINT_JSON=/g'
+echo ""
+EOF
 
-
-def run_streaming(cmd: list[str], *, env: dict[str, str] | None = None, label: str = "cmd") -> None:
-    stop_hb = threading.Event()
-
-    def heartbeat() -> None:
-        t0 = time.time()
-        while not stop_hb.wait(12.0):
-            print(f"[{label}] still running ({int(time.time() - t0)}s elapsed)...", flush=True)
-
-    hb = threading.Thread(target=heartbeat, daemon=True)
-    hb.start()
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-            env=env,
-        )
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            sys.stdout.write(line)
-            sys.stdout.flush()
-        rc = proc.wait()
-        if rc != 0:
-            raise RuntimeError(f"{label} exited with status {rc}")
-    finally:
-        stop_hb.set()
-
-
-def pid_alive(pid_file: Path) -> int | None:
-    if not pid_file.is_file():
-        return None
-    try:
-        pid = int(pid_file.read_text(encoding="utf-8").strip())
-        os.kill(pid, 0)
-        return pid
-    except (ValueError, OSError):
-        return None
-
-
-def stop_pid(pid_file: Path, pattern: str) -> None:
-    pid = pid_alive(pid_file)
-    if pid is not None:
-        try:
-            os.killpg(os.getpgid(pid), signal.SIGTERM)
-        except OSError:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except OSError:
-                pass
-        for _ in range(30):
-            try:
-                os.kill(pid, 0)
-                time.sleep(0.25)
-            except OSError:
-                break
-    subprocess.run(["pkill", "-f", pattern], check=False)
-    pid_file.unlink(missing_ok=True)
-
-
-MODELS_DIR.mkdir(parents=True, exist_ok=True)
-LOG_DIR.mkdir(parents=True, exist_ok=True)
-(DATA_DIR / "profiles").mkdir(parents=True, exist_ok=True)
-
-if DRIVE_MOUNTED:
-    DRIVE_MODELS_DIR.mkdir(parents=True, exist_ok=True)
-    DRIVE_PROFILES_DIR.mkdir(parents=True, exist_ok=True)
-    readme_marker = DRIVE_ROOT / "README.txt"
-    if not readme_marker.is_file():
-        readme_marker.write_text(
-            "Dedicated Google Drive artifact cache for repository Qwen4-35B-A3B-Q4_K_M (Basalt-Ada sm_89).\n"
-            "Do not mix unrelated model repositories into this directory.\n",
-            encoding="utf-8",
-        )
-    st_vfs = os.statvfs(str(DRIVE_ROOT))
-    drive_free_gib = (st_vfs.f_bavail * st_vfs.f_frsize) / (1024**3)
-    print(f"[vm] Dedicated Google Drive folder ready: {DRIVE_ROOT} ({drive_free_gib:.2f} GiB free)", flush=True)
-else:
-    drive_free_gib = 0.0
-    if USE_DRIVE:
-        print("[vm] WARNING: /content/drive/MyDrive is not mounted; proceeding with VM local storage only.", flush=True)
-
-gpu_check = subprocess.run(
-    ["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader"],
-    capture_output=True,
-    text=True,
-    check=True,
-).stdout.strip()
-print(f"[vm] GPU detected: {gpu_check}", flush=True)
-
-if not Path("/opt/basalt/bin/basalt").is_file():
-    print(f"[vm] Extracting single-layer runtime from ghcr.io/{GHCR_REPO}:{GHCR_TAG} ...", flush=True)
-    tok_url = f"https://ghcr.io/token?scope=repository:{GHCR_REPO}:pull"
-    token = json.loads(urllib.request.urlopen(tok_url, timeout=20).read().decode("utf-8"))["token"]
-    m_req = urllib.request.Request(
-        f"https://ghcr.io/v2/{GHCR_REPO}/manifests/{GHCR_TAG}",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json",
-        },
-    )
-    manifest = json.loads(urllib.request.urlopen(m_req, timeout=20).read().decode("utf-8"))
-    layers = manifest.get("layers") or []
-    if len(layers) != 1:
-        raise RuntimeError(f"Expected 1 single-layer blob, got {len(layers)}")
-    digest = layers[0]["digest"]
-    size_mib = int(layers[0].get("size") or 0) / (1024**2)
-    print(f"[vm] Pulling 1-layer blob {digest[:19]} ({size_mib:.1f} MiB) -> /opt/basalt + /usr/local/cuda-13.5", flush=True)
-    extract_cmd = (
-        f"curl -fsSL -H 'Authorization: Bearer {token}' "
-        f"'https://ghcr.io/v2/{GHCR_REPO}/blobs/{digest}' "
-        "| tar -xzf - -C / opt/basalt usr/local/cuda-13.5"
-    )
-    run_streaming(["bash", "-c", extract_cmd], label="ghcr-extract")
-    subprocess.run(["ln", "-sfn", "/usr/local/cuda-13.5", "/usr/local/cuda"], check=True)
-    Path("/etc/ld.so.conf.d/00-basalt-cuda135.conf").write_text(
-        "/usr/local/cuda-13.5/compat\n/usr/local/cuda-13.5/targets/x86_64-linux/lib\n",
-        encoding="utf-8",
-    )
-    subprocess.run(["ldconfig"], check=True)
-    print("[vm] Single-layer Basalt-Ada runtime extracted cleanly.", flush=True)
-
-need_ffmpeg = False
-try:
-    ctypes.CDLL("libavformat.so.60")
-    ctypes.CDLL("libavcodec.so.60")
-except OSError:
-    need_ffmpeg = True
-
-if need_ffmpeg:
-    print("[vm] Installing FFmpeg 6 shared libraries...", flush=True)
-    run_streaming(
-        [
-            "bash",
-            "-c",
-            "DEBIAN_FRONTEND=noninteractive apt-get update -qq && "
-            "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "
-            "libavcodec60 libavformat60 libavutil58 libswscale7",
-        ],
-        label="apt-ffmpeg",
-    )
-
-if not Path("/usr/local/bin/cloudflared").is_file():
-    print("[vm] Installing cloudflared...", flush=True)
-    run_streaming(
-        [
-            "bash",
-            "-c",
-            "curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 "
-            "-o /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared",
-        ],
-        label="cloudflared-install",
-    )
-
-venv_py = Path(sys.executable)
-shutil.rmtree("/opt/basalt/.venv", ignore_errors=True)
-purelib = "/opt/basalt/pylib"
-Path(purelib).mkdir(parents=True, exist_ok=True)
-check = subprocess.run(
-    [str(venv_py), "-c", "import huggingface_hub, hf_xet, aiohttp, numpy"],
-    capture_output=True,
-    text=True,
-)
-if check.returncode != 0:
-    print("[vm] Installing Python runtime packages into Colab Python...", flush=True)
-    pip_cmd = [
-        str(venv_py),
-        "-m",
-        "pip",
-        "install",
-        "-q",
-        "--no-cache-dir",
-        "-r",
-        "/opt/basalt/requirements.txt",
-        "huggingface_hub>=1.0.0",
-        "hf-xet>=1.0.0",
-    ]
-    if subprocess.run([str(venv_py), "-m", "pip", "install", "--help"], capture_output=True, text=True).stdout.find("--break-system-packages") != -1:
-        pip_cmd.insert(4, "--break-system-packages")
-    run_streaming(pip_cmd, label="pip-deps")
-
-with tarfile.open(fileobj=io.BytesIO(base64.b64decode(PKG_TAR_B64)), mode="r:gz") as tf:
-    tf.extractall(purelib, filter="data")
-if purelib not in sys.path:
-    sys.path.insert(0, purelib)
-from qwen4_basalt.pack_manager import PackValidationError, inspect_basalt_pack
-
-RUNTIME_ENV = {
-    **os.environ,
-    "PATH": f"/opt/basalt/.venv/bin:/opt/basalt/bin:/usr/local/cuda-13.5/bin:{os.environ.get('PATH', '')}",
-    "LD_LIBRARY_PATH": (
-        "/usr/local/cuda-13.5/compat:/usr/local/cuda-13.5/targets/x86_64-linux/lib:"
-        f"{os.environ.get('LD_LIBRARY_PATH', '')}"
-    ).rstrip(":"),
-    "PYTHONPATH": f"{purelib}:{os.environ.get('PYTHONPATH', '')}".rstrip(":"),
-    "HOME": str(DATA_DIR),
-    "PYTHONUNBUFFERED": "1",
-    "HF_XET_HIGH_PERFORMANCE": "1",
-    "BASALT_MODEL_PATH": str(MODEL_PACK),
-    "BASALT_EXPERT_PROFILE": str(PROFILE_PATH),
-    "BASALT_PORT": str(PORT),
-    "BASALT_MAX_CONTEXT": str(MAX_CONTEXT),
-    "BASALT_DOWNLOAD_SOURCE": DOWNLOAD_SOURCE,
-    "BASALT_AUTO_DOWNLOAD": "true",
-    "BASALT_API_KEY": API_KEY,
-}
-if REASONING_EFFORT:
-    RUNTIME_ENV["BASALT_REASONING_EFFORT"] = REASONING_EFFORT
-if HF_TOKEN:
-    RUNTIME_ENV["HF_TOKEN"] = HF_TOKEN
-if MS_TOKEN:
-    RUNTIME_ENV["MODELSCOPE_API_TOKEN"] = MS_TOKEN
-
-if not PROFILE_PATH.is_file():
-    if DRIVE_MOUNTED and DRIVE_PROFILE_PATH.is_file() and DRIVE_PROFILE_PATH.stat().st_size >= 1024:
-        shutil.copy2(DRIVE_PROFILE_PATH, PROFILE_PATH)
-        print(f"[vm] Restored hot-expert profile from Google Drive ({DRIVE_PROFILE_PATH})", flush=True)
-    else:
-        bundled = Path("/opt/basalt/data/profiles/qwen4exp-40x256.prof")
-        if bundled.is_file():
-            shutil.copy2(bundled, PROFILE_PATH)
-            print(f"[vm] Seeded calibrated hot-expert profile -> {PROFILE_PATH}", flush=True)
-            if DRIVE_MOUNTED:
-                shutil.copy2(PROFILE_PATH, DRIVE_PROFILE_PATH)
-                print(f"[vm] Persisted hot-expert profile -> {DRIVE_PROFILE_PATH}", flush=True)
-elif DRIVE_MOUNTED and not DRIVE_PROFILE_PATH.is_file():
-    shutil.copy2(PROFILE_PATH, DRIVE_PROFILE_PATH)
-    print(f"[vm] Persisted hot-expert profile -> {DRIVE_PROFILE_PATH}", flush=True)
-
-drive_pack_status = "disabled"
-if MODEL_PACK.is_file():
-    info = inspect_basalt_pack(MODEL_PACK)
-    print(f"[vm] Reusing verified local model pack ({info.file_bytes / (1024**3):.2f} GiB)", flush=True)
-elif DRIVE_MOUNTED and DRIVE_MODEL_PACK.is_file():
-    try:
-        d_info = inspect_basalt_pack(DRIVE_MODEL_PACK)
-        print(
-            f"[vm] Found verified pack in Google Drive ({DRIVE_MODEL_PACK}, {d_info.file_bytes / (1024**3):.2f} GiB); "
-            "streaming onto local VM SSD and warming RAM page cache...",
-            flush=True,
-        )
-        dt_copy = copy_with_progress(DRIVE_MODEL_PACK, MODEL_PACK, label="drive->vm", drop_src_cache=True)
-        inspect_basalt_pack(MODEL_PACK)
-        print(f"[vm] Restored pack from Google Drive in {dt_copy:.1f}s (skipped download & conversion!)", flush=True)
-        warm_ple_page_cache(MODEL_PACK)
-        drive_pack_status = f"restored_from_drive ({DRIVE_MODEL_PACK})"
-    except PackValidationError as exc:
-        print(f"[vm] WARNING: Cached Google Drive pack failed validation ({exc}); rebuilding...", flush=True)
-        DRIVE_MODEL_PACK.unlink(missing_ok=True)
-
-if not MODEL_PACK.is_file():
-    print("[vm] Building Qwen4-35B-A3B-Q4_K_M.basalt (37.36 GiB) on Colab VM...", flush=True)
-    run_streaming(
-        [
-            str(venv_py),
-            "-m",
-            "qwen4_basalt.cli",
-            "build-pack",
-            "--source",
-            DOWNLOAD_SOURCE,
-            "--out",
-            str(MODEL_PACK),
-        ],
-        env=RUNTIME_ENV,
-        label="build-pack",
-    )
-
-if DRIVE_MOUNTED and not DRIVE_MODEL_PACK.is_file():
-    pack_bytes = MODEL_PACK.stat().st_size
-    st_vfs = os.statvfs(str(DRIVE_ROOT))
-    free_bytes = st_vfs.f_bavail * st_vfs.f_frsize
-    required_bytes = pack_bytes + (1 << 30)
-    if free_bytes >= required_bytes:
-        print(
-            f"[vm] Saving {pack_bytes / (1024**3):.2f} GiB .basalt pack to dedicated Google Drive folder "
-            f"{DRIVE_MODEL_PACK} ({free_bytes / (1024**3):.2f} GiB free)...",
-            flush=True,
-        )
-        dt_save = copy_with_progress(MODEL_PACK, DRIVE_MODEL_PACK, label="vm->drive", drop_dst_cache=True)
-        d_verify = inspect_basalt_pack(DRIVE_MODEL_PACK)
-        print(
-            f"[vm] Persisted & verified {d_verify.path} ({d_verify.file_bytes / (1024**3):.2f} GiB) "
-            f"on Google Drive in {dt_save:.1f}s",
-            flush=True,
-        )
-        warm_ple_page_cache(MODEL_PACK)
-        drive_pack_status = f"saved_to_drive ({DRIVE_MODEL_PACK})"
-    else:
-        print(
-            f"[vm] WARNING: Google Drive has only {free_bytes / (1024**3):.2f} GiB free "
-            f"(need {required_bytes / (1024**3):.2f} GiB); skipping Drive pack upload.",
-            flush=True,
-        )
-        drive_pack_status = f"insufficient_drive_space ({free_bytes / (1024**3):.2f} GiB free)"
-elif DRIVE_MOUNTED and DRIVE_MODEL_PACK.is_file() and drive_pack_status == "disabled":
-    drive_pack_status = f"present_on_drive ({DRIVE_MODEL_PACK})"
-
-fd = os.open(str(KEY_PATH), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-with os.fdopen(fd, "w", encoding="utf-8") as kh:
-    kh.write(API_KEY + "\n")
-
-run_streaming(
-    [
-        str(venv_py),
-        "-m",
-        "qwen4_basalt.cli",
-        "render-config",
-        "--model-path",
-        str(MODEL_PACK),
-        "--port",
-        str(PORT),
-        "--profile-path",
-        str(PROFILE_PATH),
-        "--include-profile",
-        "--out",
-        str(CONFIG_PATH),
-    ],
-    env=RUNTIME_ENV,
-    label="render-config",
-)
-
-reuse_serve = False
-existing_serve_pid = pid_alive(SERVE_PID_FILE)
-if not RESTART_ONLY and existing_serve_pid is not None:
-    try:
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{PORT}/health",
-            headers={"Authorization": f"Bearer {API_KEY}"},
-        )
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            health = json.loads(resp.read().decode("utf-8"))
-        if health.get("loaded") is True:
-            print(f"[vm] Reusing warm basalt serve (PID {existing_serve_pid}): {json.dumps(health)}", flush=True)
-            reuse_serve = True
-    except Exception:
-        reuse_serve = False
-
-if not reuse_serve:
-    stop_pid(SERVE_PID_FILE, "^/opt/basalt/bin/basalt serve")
-    print("[vm] Starting basalt serve (preloading 10,240 experts into L4 24GB VRAM)...", flush=True)
-    with SERVE_LOG.open("ab") as lf:
-        serve_proc = subprocess.Popen(
-            [
-                "/opt/basalt/bin/basalt",
-                "serve",
-                "--python",
-                str(venv_py),
-                "--config",
-                str(CONFIG_PATH),
-                "--host",
-                "127.0.0.1",
-                "--api-key-file",
-                str(KEY_PATH),
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=lf,
-            stderr=subprocess.STDOUT,
-            cwd="/opt/basalt",
-            env=RUNTIME_ENV,
-            start_new_session=True,
-            close_fds=True,
-        )
-    SERVE_PID_FILE.write_text(f"{serve_proc.pid}\n", encoding="utf-8")
-
-    t0 = time.time()
-    while True:
-        if serve_proc.poll() is not None:
-            tail = SERVE_LOG.read_text(encoding="utf-8", errors="replace")[-3000:]
-            raise RuntimeError(f"basalt serve exited prematurely:\n{tail}")
-        try:
-            req = urllib.request.Request(
-                f"http://127.0.0.1:{PORT}/health",
-                headers={"Authorization": f"Bearer {API_KEY}"},
-            )
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                health = json.loads(resp.read().decode("utf-8"))
-            if health.get("loaded") is True:
-                print(f"[vm] basalt serve READY & WARM in {time.time() - t0:.1f}s: {json.dumps(health)}", flush=True)
-                break
-            if int(time.time() - t0) % 10 == 0:
-                print(f"[vm] loading weights into L4 VRAM ({int(time.time() - t0)}s): {json.dumps(health)}", flush=True)
-        except Exception:
-            if int(time.time() - t0) % 10 == 0 and int(time.time() - t0) > 0:
-                print(f"[vm] waiting for HTTP listener ({int(time.time() - t0)}s)...", flush=True)
-        if time.time() - t0 > 300:
-            tail = SERVE_LOG.read_text(encoding="utf-8", errors="replace")[-3000:]
-            raise TimeoutError(f"Timed out waiting for basalt serve preload:\n{tail}")
-        time.sleep(2.0)
-
-tunnel_url = ""
-existing_tunnel_pid = pid_alive(TUNNEL_PID_FILE)
-if existing_tunnel_pid is not None and TUNNEL_LOG.is_file():
-    matches = re.findall(r"https://[a-z0-9-]+\.trycloudflare\.com", TUNNEL_LOG.read_text(encoding="utf-8", errors="replace"))
-    if matches:
-        tunnel_url = matches[-1]
-        print(f"[vm] Reusing active Cloudflare Tunnel (PID {existing_tunnel_pid}): {tunnel_url}", flush=True)
-    elif PUBLIC_URL_OVERRIDE:
-        tunnel_url = PUBLIC_URL_OVERRIDE
-
-if not tunnel_url:
-    stop_pid(TUNNEL_PID_FILE, "^/usr/local/bin/cloudflared tunnel")
-    TUNNEL_LOG.unlink(missing_ok=True)
-    if CF_TOKEN:
-        cf_cmd = ["/usr/local/bin/cloudflared", "tunnel", "--no-autoupdate", "run", "--token", CF_TOKEN]
-    else:
-        cf_cmd = ["/usr/local/bin/cloudflared", "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{PORT}"]
-    print("[vm] Starting Cloudflare Tunnel...", flush=True)
-    with TUNNEL_LOG.open("wb") as tf:
-        cf_proc = subprocess.Popen(
-            cf_cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=tf,
-            stderr=subprocess.STDOUT,
-            env=RUNTIME_ENV,
-            start_new_session=True,
-            close_fds=True,
-        )
-    TUNNEL_PID_FILE.write_text(f"{cf_proc.pid}\n", encoding="utf-8")
-
-    if CF_TOKEN:
-        time.sleep(4.0)
-        if cf_proc.poll() is not None:
-            raise RuntimeError(TUNNEL_LOG.read_text(encoding="utf-8", errors="replace"))
-        tunnel_url = PUBLIC_URL_OVERRIDE or "(configured in Cloudflare Zero Trust dashboard)"
-    else:
-        t_cf = time.time()
-        while time.time() - t_cf < 60:
-            if cf_proc.poll() is not None:
-                raise RuntimeError(TUNNEL_LOG.read_text(encoding="utf-8", errors="replace"))
-            if TUNNEL_LOG.is_file():
-                text = TUNNEL_LOG.read_text(encoding="utf-8", errors="replace")
-                matches = re.findall(r"https://[a-z0-9-]+\.trycloudflare\.com", text)
-                if matches:
-                    tunnel_url = matches[-1]
-                    break
-            time.sleep(1.0)
-        if not tunnel_url:
-            raise TimeoutError("Timed out waiting for trycloudflare.com URL")
-
-gpu_mem = subprocess.run(
-    ["nvidia-smi", "--query-gpu=name,memory.used,memory.total,power.draw", "--format=csv,noheader"],
-    capture_output=True,
-    text=True,
-    check=True,
-).stdout.strip()
-
-result = {
-    "session": SESSION_NAME,
-    "public_url": tunnel_url.rstrip("/"),
-    "openai_base_url": f"{tunnel_url.rstrip('/')}/v1" if tunnel_url.startswith("http") else "",
-    "anthropic_base_url": tunnel_url.rstrip("/") if tunnel_url.startswith("http") else "",
-    "model": "Qwen4-35B-A3B",
-    "max_context": MAX_CONTEXT,
-    "gpu": gpu_mem,
-    "drive_dir": str(DRIVE_ROOT) if DRIVE_MOUNTED else "",
-    "drive_pack_status": drive_pack_status,
-    "serve_pid": pid_alive(SERVE_PID_FILE),
-    "tunnel_pid": pid_alive(TUNNEL_PID_FILE),
-}
-print("ENDPOINT_JSON=" + json.dumps(result), flush=True)
-PY
-
-    echo "[colab-l4] Running unified deployment on Colab VM '${COLAB_SESSION}'..."
-    local deploy_out=""
-    local exec_attempt=1
-    while [[ "${exec_attempt}" -le 3 ]]; do
-        if deploy_out="$(colab_cmd exec -s "${COLAB_SESSION}" --timeout 2400 -f "${remote_script}" | tee /dev/stderr)"; then
-            break
-        fi
-        if printf '%s' "${deploy_out}" | grep -q "ENDPOINT_JSON="; then
-            break
-        fi
-        echo "[colab-l4] Transient Colab websocket drop (attempt ${exec_attempt}/3); reconnecting in 5s..." >&2
-        colab_cmd restart-kernel -s "${COLAB_SESSION}" >/dev/null 2>&1 || true
-        sleep 5
-        exec_attempt=$((exec_attempt + 1))
-    done
-
-    local endpoint_json
-    endpoint_json="$(printf '%s\n' "${deploy_out}" | grep '^ENDPOINT_JSON=' | tail -n 1 | sed 's/^ENDPOINT_JSON=//')"
-    if [[ -z "${endpoint_json}" ]]; then
-        echo "[colab-l4] ERROR: Failed to parse ENDPOINT_JSON from Colab deployment output" >&2
+    echo "[colab-cpp] Deploying pure C++20 Anthropic gateway on Colab L4 '${session}'..."
+    local deploy_out
+    deploy_out="$(colab_run_bash "${session}" "${vm_script}" 2400 | tee /dev/stderr)"
+    local ep_json
+    ep_json="$(printf '%s\n' "${deploy_out}" | grep 'ENDPOINT_JSON=' | tail -n 1 | sed 's/.*ENDPOINT_JSON=//')"
+    if [[ -z "${ep_json}" ]]; then
+        echo "[colab-cpp] ERROR: Failed to parse ENDPOINT_JSON from VM output." >&2
         exit 1
     fi
 
-    ENDPOINT_JSON_IN="${endpoint_json}" API_KEY_IN="${api_key}" ENDPOINT_PATH_IN="${ENDPOINT_FILE}" python3 - <<'PY'
-import json, os, time
-from pathlib import Path
+    local ep_file="${COLAB_ENDPOINTS_DIR}/${session}.json"
+    printf '%s\n' "${ep_json}" | jq --arg key "${api_key}" --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        '. + {api_key: $key, updated_at: $ts}' > "${ep_file}"
+    chmod 600 "${ep_file}"
 
-data = json.loads(os.environ["ENDPOINT_JSON_IN"])
-data["api_key"] = os.environ["API_KEY_IN"]
-data["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-out = Path(os.environ["ENDPOINT_PATH_IN"])
-fd = os.open(str(out), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-with os.fdopen(fd, "w", encoding="utf-8") as fh:
-    json.dump(data, fh, indent=2)
-    fh.write("\n")
-PY
+    local pub_url
+    pub_url="$(jq -r '.anthropic_base_url' "${ep_file}")"
+    local cap=$(( parallel * 2 ))
+    if [[ "${cap}" -lt 2 ]]; then cap=2; fi
+    register_pool_backend "${session}" "${pub_url}" "${api_key}" "${cap}"
 
-    echo "[colab-l4] Deployment ready!"
-    print_endpoint_card
+    echo "======================================================================"
+    echo "  Colab L4 Pure C++20 Anthropic Node Ready: ${session}"
+    echo "======================================================================"
+    echo "  Anthropic Base URL : ${pub_url}"
+    echo "  Node API Key       : ${api_key}"
+    echo "  Model              : Qwen4-35B-A3B (parallel=${parallel}, ctx=${BASALT_MAX_CONTEXT})"
+    echo "  Registered in Pool : ${POOL_STATE_FILE}"
+    echo "----------------------------------------------------------------------"
+    echo "  Claude Code quick config:"
+    echo "    export ANTHROPIC_BASE_URL=\"${pub_url}\""
+    echo "    export ANTHROPIC_API_KEY=\"${api_key}\""
+    echo "    export ANTHROPIC_MODEL=\"Qwen4-35B-A3B\""
+    echo "======================================================================"
 }
 
-print_endpoint_card() {
-    if [[ ! -f "${ENDPOINT_FILE}" ]]; then
-        echo "[colab-l4] No endpoint metadata recorded yet at ${ENDPOINT_FILE}"
-        return
-    fi
-    ENDPOINT_PATH_IN="${ENDPOINT_FILE}" API_KEY_PATH_IN="${API_KEY_FILE}" python3 - <<'PY'
-import json, os
-data = json.loads(open(os.environ["ENDPOINT_PATH_IN"], encoding="utf-8").read())
-pub = data.get("public_url", "")
-oai = data.get("openai_base_url", "")
-key = data.get("api_key", "")
-model = data.get("model", "Qwen4-35B-A3B")
-ctx = data.get("max_context", 262144)
-gpu = data.get("gpu", "")
-drive_dir = data.get("drive_dir", "")
-drive_status = data.get("drive_pack_status", "")
+usage() {
+    cat <<EOF
+Usage: bash scripts/colab-l4-service.sh <command> [options]
 
-print("======================================================================")
-print("  Qwen4-35B-A3B (Basalt-Ada sm_89 · Colab L4 24GB · 256K Context)")
-print("======================================================================")
-print(f"  GPU Status         : {gpu}")
-if drive_dir:
-    print(f"  Google Drive Dir   : {drive_dir} ({drive_status})")
-print(f"  Public HTTPS URL   : {pub}")
-print(f"  OpenAI Base URL    : {oai}")
-print(f"  Anthropic Base URL : {pub}")
-print(f"  Model ID           : {model} (max_context={ctx})")
-print(f"  API Key            : {key}")
-print(f"  Edit API Key File  : {os.environ['API_KEY_PATH_IN']}")
-print("----------------------------------------------------------------------")
-if oai:
-    print("  Quick curl test:")
-    print(f"    curl -sS {oai}/chat/completions \\")
-    print("      -H 'Content-Type: application/json' \\")
-    print(f"      -H 'Authorization: Bearer {key}' \\")
-    print(f"      -d '{{\"model\":\"{model}\",\"messages\":[{{\"role\":\"user\",\"content\":\"你好，简短介绍一下你自己\"}}],\"max_tokens\":128}}'")
-print("======================================================================")
-PY
+Pure C++20 Zero-Python Colab L4 + Cloudflare Tunnel + Multi-Instance Pool Manager:
+  up [--session NAME] [--api-key KEY] [--parallel 1..8] [--kv MODE] [--no-drive] [--tunnel-token TOK] [--public-url URL]
+      Provision a Google Colab L4, run pure C++20 qwen4-gateway + Basalt-Ada sm_89 + Cloudflare Tunnel,
+      and register it in ${POOL_STATE_FILE}.
+
+  pool-up [--count N] [--parallel 1..8] [--kv MODE]
+      Provision N Colab L4 instances (qwen4-l4-1 .. qwen4-l4-N) and register all into ${POOL_STATE_FILE}.
+
+  pool-start [--host 127.0.0.1] [--port 18080] [--admin-key KEY]
+      Launch local C++20 multi-Colab Anthropic Pool Router & Key Issuer over all registered L4 backends.
+
+  key-create [--label NAME] [--max-tokens N]
+      Issue a new Anthropic API key (sk-ant-qwen4-...) in ${KEYS_FILE}.
+
+  key-list
+      Show all issued API keys and per-key token usage ledger.
+
+  key-revoke <KEY_ID>
+      Revoke an issued API key immediately.
+
+  status [--session NAME]
+      Check live /health and /v1/status across active Colab L4 endpoints.
+
+  logs [--session NAME]
+      Tail C++20 qwen4-gateway and cloudflared logs from the Colab L4 VM.
+
+  down [--session NAME | --all]
+      Sync expert profile to Drive, terminate Colab L4 VM(s), and remove from pool.
+EOF
 }
 
 cmd="${1:-help}"
@@ -1020,142 +536,147 @@ shift || true
 
 case "${cmd}" in
     up)
-        cli_api_key=""
-        cli_tunnel_token="${CF_TUNNEL_TOKEN}"
-        cli_public_url="${CF_PUBLIC_URL}"
-        cli_use_drive="${COLAB_MOUNT_DRIVE}"
-        cli_drive_dir="${COLAB_DRIVE_DIR}"
+        sess="${COLAB_SESSION}"
+        cli_key=""
+        par="${BASALT_PARALLEL}"
+        kv="${BASALT_KV}"
+        use_drv="${COLAB_MOUNT_DRIVE}"
+        drv_dir="${COLAB_DRIVE_DIR}"
+        cf_tok="${CF_TUNNEL_TOKEN}"
+        cf_url="${CF_PUBLIC_URL}"
         while [[ $# -gt 0 ]]; do
             case "$1" in
-                --api-key)
-                    cli_api_key="${2:?--api-key requires a value}"
-                    shift 2
-                    ;;
-                --drive-dir)
-                    cli_drive_dir="${2:?--drive-dir requires a value}"
-                    cli_use_drive="true"
-                    shift 2
-                    ;;
-                --no-drive)
-                    cli_use_drive="false"
-                    shift
-                    ;;
-                --tunnel-token)
-                    cli_tunnel_token="${2:?--tunnel-token requires a value}"
-                    shift 2
-                    ;;
-                --public-url)
-                    cli_public_url="${2:?--public-url requires a value}"
-                    shift 2
-                    ;;
-                -h|--help)
-                    usage
-                    exit 0
-                    ;;
-                *)
-                    echo "Unknown option for 'up': $1" >&2
-                    usage >&2
-                    exit 1
-                    ;;
+                --session) sess="$2"; shift 2 ;;
+                --api-key) cli_key="$2"; shift 2 ;;
+                --parallel) par="$2"; shift 2 ;;
+                --kv) kv="$2"; shift 2 ;;
+                --drive-dir) drv_dir="$2"; use_drv="true"; shift 2 ;;
+                --no-drive) use_drv="false"; shift ;;
+                --tunnel-token) cf_tok="$2"; shift 2 ;;
+                --public-url) cf_url="$2"; shift 2 ;;
+                -h|--help) usage; exit 0 ;;
+                *) echo "Unknown option: $1" >&2; exit 1 ;;
             esac
         done
-        resolved_key="$(resolve_or_create_api_key "${cli_api_key}")"
-        ensure_colab_session
-        ensure_drive_mounted "${cli_use_drive}"
-        deploy_on_vm "${resolved_key}" "${cli_tunnel_token}" "${cli_public_url}" "false" "${cli_use_drive}" "${cli_drive_dir}"
+        key="$(resolve_node_api_key "${cli_key}")"
+        ensure_colab_session "${sess}"
+        ensure_drive_mounted "${sess}" "${use_drv}"
+        deploy_cpp_node "${sess}" "${key}" "${par}" "${kv}" "${cf_tok}" "${cf_url}" "${use_drv}" "${drv_dir}"
         ;;
 
-    rotate-key)
-        new_arg="${1:-}"
-        if [[ "${new_arg}" == "--random" ]]; then
-            rm -f "${API_KEY_FILE}"
-            resolved_key="$(resolve_or_create_api_key "")"
-        elif [[ -n "${new_arg}" ]]; then
-            resolved_key="$(resolve_or_create_api_key "${new_arg}")"
-        else
-            resolved_key="$(resolve_or_create_api_key "")"
-        fi
-        ensure_colab_session
-        deploy_on_vm "${resolved_key}" "${CF_TUNNEL_TOKEN}" "${CF_PUBLIC_URL}" "true" "${COLAB_MOUNT_DRIVE}" "${COLAB_DRIVE_DIR}"
+    pool-up)
+        count=2
+        par="${BASALT_PARALLEL}"
+        kv="${BASALT_KV}"
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --count) count="$2"; shift 2 ;;
+                --parallel) par="$2"; shift 2 ;;
+                --kv) kv="$2"; shift 2 ;;
+                *) echo "Unknown option: $1" >&2; exit 1 ;;
+            esac
+        done
+        key="$(resolve_node_api_key "")"
+        for idx in $(seq 1 "${count}"); do
+            sess="qwen4-l4-${idx}"
+            ensure_colab_session "${sess}"
+            ensure_drive_mounted "${sess}" "${COLAB_MOUNT_DRIVE}"
+            deploy_cpp_node "${sess}" "${key}" "${par}" "${kv}" "" "" "${COLAB_MOUNT_DRIVE}" "${COLAB_DRIVE_DIR}"
+        done
+        echo "[colab-cpp] All ${count} Colab L4 nodes ready in ${POOL_STATE_FILE}."
+        echo "[colab-cpp] Start aggregated Anthropic pool router with: bash scripts/colab-l4-service.sh pool-start"
+        ;;
+
+    pool-start)
+        ensure_local_gateway
+        host="127.0.0.1"
+        port="${BASALT_PORT}"
+        admin_key="${QWEN4_ADMIN_KEY:-$(resolve_node_api_key "")}"
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --host) host="$2"; shift 2 ;;
+                --port) port="$2"; shift 2 ;;
+                --admin-key) admin_key="$2"; shift 2 ;;
+                *) echo "Unknown option: $1" >&2; exit 1 ;;
+            esac
+        done
+        exec "${GATEWAY_BIN}" pool \
+            --host "${host}" \
+            --port "${port}" \
+            --pool-file "${POOL_STATE_FILE}" \
+            --keys-file "${KEYS_FILE}" \
+            --admin-key "${admin_key}"
+        ;;
+
+    key-create)
+        ensure_local_gateway
+        exec "${GATEWAY_BIN}" key create --keys-file "${KEYS_FILE}" "$@"
+        ;;
+
+    key-list)
+        ensure_local_gateway
+        exec "${GATEWAY_BIN}" key list --keys-file "${KEYS_FILE}"
+        ;;
+
+    key-revoke)
+        ensure_local_gateway
+        kid="${1:?Usage: key-revoke <KEY_ID>}"
+        exec "${GATEWAY_BIN}" key revoke --keys-file "${KEYS_FILE}" --id "${kid}"
         ;;
 
     status)
-        if [[ -f "${ENDPOINT_FILE}" ]]; then
-            ENDPOINT_PATH_IN="${ENDPOINT_FILE}" python3 - <<'PY'
-import json, os, urllib.request
-data = json.loads(open(os.environ["ENDPOINT_PATH_IN"], encoding="utf-8").read())
-pub = data.get("public_url", "")
-key = data.get("api_key", "")
-if pub.startswith("http"):
-    req = urllib.request.Request(
-        f"{pub}/v1/status",
-        headers={"User-Agent": "qwen4-ctl/0.2", **({"Authorization": f"Bearer {key}"} if key else {})},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=10) as r:
-            st = json.loads(r.read().decode("utf-8"))
-        gpu = (st.get("machine") or {}).get("gpu") or {}
-        lt = st.get("last_timings") or {}
-        print("=== LIVE TUNNEL /v1/status ===")
-        print(
-            f"  status={st.get('status', 'ok')} loaded={st.get('loaded')} uptime={st.get('uptime_s')}s "
-            f"ctx={(st.get('context') or {}).get('max_positions')}"
-        )
-        if gpu:
-            print(
-                f"  gpu={gpu.get('name')} vram={gpu.get('used_mib')}/{gpu.get('total_mib')} MiB "
-                f"temp={gpu.get('temp_c')}C power={gpu.get('power_w')}W"
-            )
-        if lt:
-            print(
-                f"  last_request: pp={lt.get('prompt_per_second')} tok/s "
-                f"tg={lt.get('predicted_per_second')} tok/s "
-                f"drafts={lt.get('draft_n_accepted')}/{lt.get('draft_n')}"
-            )
-    except Exception as exc:
-        print(f"=== LIVE TUNNEL PROBE FAILED: {exc} ===")
-PY
-            print_endpoint_card
-        else
-            echo "[colab-l4] No active endpoint file at ${ENDPOINT_FILE}. Run 'make colab-up' first."
-            exit 1
+        require_tool jq
+        shopt -s nullglob
+        files=("${COLAB_ENDPOINTS_DIR}"/*.json)
+        if [[ ${#files[@]} -eq 0 ]]; then
+            echo "[colab-cpp] No active Colab L4 endpoints recorded in ${COLAB_ENDPOINTS_DIR}."
+            exit 0
         fi
+        for f in "${files[@]}"; do
+            sess="$(jq -r '.session' "${f}")"
+            url="$(jq -r '.anthropic_base_url' "${f}")"
+            key="$(jq -r '.api_key' "${f}")"
+            echo "=== ${sess} (${url}) ==="
+            curl -fsS -m 8 -H "x-api-key: ${key}" "${url}/v1/status" | jq . || echo "  UNREACHABLE"
+        done
         ;;
 
     logs)
-        ensure_colab_session
-        colab_cmd exec -s "${COLAB_SESSION}" --timeout 60 <<'PY'
-from pathlib import Path
-for name, p in [("BASALT SERVE", Path("/content/data/logs/basalt-serve.log")), ("CLOUDFLARED", Path("/content/data/logs/cloudflared.log"))]:
-    print(f"=== {name} ({p}) ===")
-    if p.is_file():
-        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-        print("\n".join(lines[-35:]))
-    else:
-        print("(not found)")
-PY
-        ;;
-
-    url)
-        colab_cmd url -s "${COLAB_SESSION}"
+        sess="${COLAB_SESSION}"
+        if [[ "${1:-}" == "--session" ]]; then sess="$2"; fi
+        tmp_log="$(mktemp)"
+        trap 'rm -f "${tmp_log}"' EXIT
+        cat > "${tmp_log}" <<'EOF'
+echo "=== qwen4-gateway.log ==="
+tail -n 40 /content/data/logs/qwen4-gateway.log 2>/dev/null || echo "(missing)"
+echo "=== cloudflared.log ==="
+tail -n 20 /content/data/logs/cloudflared.log 2>/dev/null || echo "(missing)"
+EOF
+        colab_run_bash "${sess}" "${tmp_log}" 60
         ;;
 
     down|stop)
-        if colab_cmd status -s "${COLAB_SESSION}" >/dev/null 2>&1; then
-            echo "[colab-l4] Syncing learned hot-expert profile back to Google Drive (if mounted)..."
-            DRIVE_DIR_IN="${COLAB_DRIVE_DIR}" colab_cmd exec -s "${COLAB_SESSION}" --timeout 30 <<PY >/dev/null 2>&1 || true
-from pathlib import Path
-import shutil
-src = Path("/content/data/profiles/qwen4exp-40x256.prof")
-dst = Path("${COLAB_DRIVE_DIR}") / "profiles" / "qwen4exp-40x256.prof"
-if src.is_file() and dst.parent.is_dir():
-    shutil.copy2(src, dst)
-PY
+        if [[ "${1:-}" == "--all" ]]; then
+            shopt -s nullglob
+            for f in "${COLAB_ENDPOINTS_DIR}"/*.json; do
+                s="$(jq -r '.session' "${f}")"
+                echo "[colab-cpp] Stopping ${s}..."
+                colab_cmd stop -s "${s}" >/dev/null 2>&1 || true
+                rm -f "${f}"
+            done
+            rm -f "${POOL_STATE_FILE}"
+        else
+            sess="${COLAB_SESSION}"
+            if [[ "${1:-}" == "--session" ]]; then sess="$2"; fi
+            echo "[colab-cpp] Stopping ${sess}..."
+            colab_cmd stop -s "${sess}" >/dev/null 2>&1 || true
+            rm -f "${COLAB_ENDPOINTS_DIR}/${sess}.json"
+            if [[ -s "${POOL_STATE_FILE}" ]]; then
+                tmp="$(mktemp)"
+                jq --arg id "${sess}" '.backends = ((.backends // []) | map(select(.id != $id)))' "${POOL_STATE_FILE}" > "${tmp}"
+                mv "${tmp}" "${POOL_STATE_FILE}"
+            fi
         fi
-        echo "[colab-l4] Terminating Colab session '${COLAB_SESSION}'..."
-        colab_cmd stop -s "${COLAB_SESSION}"
-        rm -f "${ENDPOINT_FILE}"
-        echo "[colab-l4] Session '${COLAB_SESSION}' stopped cleanly."
         ;;
 
     -h|--help|help)

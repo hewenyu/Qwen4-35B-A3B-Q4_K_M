@@ -2,8 +2,16 @@ IMAGE ?= qwen4-basalt:sm89
 ALL_IN_ONE_IMAGE ?= qwen4-basalt:sm89-all-in-one
 PLATFORM ?= linux/amd64
 PORT ?= 18080
+BUILD_DIR ?= build
 
-.PHONY: build build-all-in-one verify-image pack up down logs smoke-test unload colab-up colab-status colab-logs colab-rotate-key colab-url colab-down test governance check
+.PHONY: build-cpp test build build-all-in-one verify-image up down logs smoke-test colab-up colab-pool-up colab-pool-start colab-key-create colab-key-list colab-status colab-logs colab-down governance check
+
+build-cpp:
+	cmake -S . -B $(BUILD_DIR) -DCMAKE_BUILD_TYPE=Release
+	cmake --build $(BUILD_DIR) -j4
+
+test: build-cpp
+	ctest --test-dir $(BUILD_DIR) --output-on-failure -V
 
 build:
 	docker buildx build --platform $(PLATFORM) --target runtime --load -t $(IMAGE) .
@@ -13,9 +21,6 @@ build-all-in-one:
 
 verify-image:
 	bash scripts/verify-single-layer.sh $(IMAGE)
-
-pack:
-	QWEN4_IMAGE=$(IMAGE) docker compose run --rm qwen4 qwen4-ctl build-pack --out /models/Qwen4-35B-A3B-Q4_K_M.basalt
 
 up:
 	QWEN4_IMAGE=$(IMAGE) docker compose up -d
@@ -27,13 +32,26 @@ logs:
 	docker compose logs -f qwen4
 
 smoke-test:
-	QWEN4_IMAGE=$(IMAGE) docker compose exec qwen4 qwen4-ctl smoke-test --url http://127.0.0.1:$(PORT)
-
-unload:
-	QWEN4_IMAGE=$(IMAGE) docker compose exec qwen4 qwen4-ctl unload --url http://127.0.0.1:$(PORT)
+	curl -fsS "http://127.0.0.1:$(PORT)/health" && echo ""
+	curl -fsS "http://127.0.0.1:$(PORT)/v1/messages" \
+		-H "Content-Type: application/json" \
+		-H "anthropic-version: 2023-06-01" \
+		-d '{"model":"Qwen4-35B-A3B","max_tokens":32,"messages":[{"role":"user","content":"Reply with READY."}]}' && echo ""
 
 colab-up:
 	bash scripts/colab-l4-service.sh up
+
+colab-pool-up:
+	bash scripts/colab-l4-service.sh pool-up --count 2
+
+colab-pool-start:
+	bash scripts/colab-l4-service.sh pool-start
+
+colab-key-create:
+	bash scripts/colab-l4-service.sh key-create --label claude-code
+
+colab-key-list:
+	bash scripts/colab-l4-service.sh key-list
 
 colab-status:
 	bash scripts/colab-l4-service.sh status
@@ -41,17 +59,8 @@ colab-status:
 colab-logs:
 	bash scripts/colab-l4-service.sh logs
 
-colab-rotate-key:
-	bash scripts/colab-l4-service.sh rotate-key
-
-colab-url:
-	bash scripts/colab-l4-service.sh url
-
 colab-down:
 	bash scripts/colab-l4-service.sh down
-
-test:
-	uv run --with pytest pytest -v
 
 governance:
 	node scripts/governance/verify-doc-budgets.mjs
