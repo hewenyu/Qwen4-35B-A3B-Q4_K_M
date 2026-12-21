@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace basalt::kernels {
@@ -247,68 +248,72 @@ void route_prior_top10(const float* logits, const ResidentTabs& held, float lamb
 }
 
 namespace {
+constexpr int kRouterHidden = 2048;
+constexpr int kRouterExperts = 256;
+constexpr int kRouterTopK = 8;
+constexpr int kWarpsPerBlock = 8;
+constexpr int kRouterGridBlocks = kRouterExperts / kWarpsPerBlock;
+
+template <int NT>
 __launch_bounds__(256, 2)
-__global__ void fused_router_bf16_256_top8_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w_bf16,
-                                                  float* __restrict__ logits, int32_t* __restrict__ ids,
-                                                  float* __restrict__ weights) {
+__global__ void router_bf16_256_gemv_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w_bf16,
+                                            float* __restrict__ logits) {
     pdl_wait();
-    __shared__ float s_x[2048];
-    __shared__ float s_logits[256];
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int tok = (int) blockIdx.x;
+    const int e = (int) blockIdx.x * kWarpsPerBlock + warp;
+    const uint4* we = reinterpret_cast<const uint4*>(w_bf16 + (size_t) e * kRouterHidden);
 
-    const float4* xt4 = reinterpret_cast<const float4*>(x + (size_t) tok * 2048);
-    float4* sx4 = reinterpret_cast<float4*>(s_x);
-    sx4[tid] = xt4[tid];
-    sx4[tid + 256] = xt4[tid + 256];
-    __syncthreads();
-
-    float* lt = logits + (size_t) tok * 256;
-    const int e_base = warp * 32;
-    for (int j = 0; j < 32; ++j) {
-        const int e = e_base + j;
-        const uint4* we = reinterpret_cast<const uint4*>(w_bf16 + (size_t) e * 2048);
-        float acc = 0.0f;
+    float acc[NT];
 #pragma unroll
-        for (int it = 0; it < 8; ++it) {
-            const int idx = it * 32 + lane;
-            const uint4 wb = we[idx];
-            const int k = idx * 8;
-            const float4 x0 = sx4[k / 4];
-            const float4 x1 = sx4[k / 4 + 1];
-            const __nv_bfloat162 b0 = *reinterpret_cast<const __nv_bfloat162*>(&wb.x);
-            const __nv_bfloat162 b1 = *reinterpret_cast<const __nv_bfloat162*>(&wb.y);
-            const __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(&wb.z);
-            const __nv_bfloat162 b3 = *reinterpret_cast<const __nv_bfloat162*>(&wb.w);
-            const float2 f0 = __bfloat1622float2(b0);
-            const float2 f1 = __bfloat1622float2(b1);
-            const float2 f2 = __bfloat1622float2(b2);
-            const float2 f3 = __bfloat1622float2(b3);
-            acc = fmaf(f0.x, x0.x, acc);
-            acc = fmaf(f0.y, x0.y, acc);
-            acc = fmaf(f1.x, x0.z, acc);
-            acc = fmaf(f1.y, x0.w, acc);
-            acc = fmaf(f2.x, x1.x, acc);
-            acc = fmaf(f2.y, x1.y, acc);
-            acc = fmaf(f3.x, x1.z, acc);
-            acc = fmaf(f3.y, x1.w, acc);
-        }
-        acc = warp_sum(acc);
-        if (lane == 0) {
-            s_logits[e] = acc;
-            lt[e] = acc;
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+
+#pragma unroll
+    for (int it = 0; it < 8; ++it) {
+        const int idx = it * 32 + lane;
+        const uint4 wb = __ldg(we + idx);
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wb.x));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wb.y));
+        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wb.z));
+        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wb.w));
+        const int k4 = idx * 2;
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float4* xt4 = reinterpret_cast<const float4*>(x + (size_t) t * kRouterHidden);
+            const float4 x0 = __ldg(xt4 + k4);
+            const float4 x1 = __ldg(xt4 + k4 + 1);
+            float a = acc[t];
+            a = fmaf(f0.x, x0.x, a);
+            a = fmaf(f0.y, x0.y, a);
+            a = fmaf(f1.x, x0.z, a);
+            a = fmaf(f1.y, x0.w, a);
+            a = fmaf(f2.x, x1.x, a);
+            a = fmaf(f2.y, x1.y, a);
+            a = fmaf(f3.x, x1.z, a);
+            a = fmaf(f3.y, x1.w, a);
+            acc[t] = a;
         }
     }
-    __syncthreads();
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        const float s = warp_sum(acc[t]);
+        if (lane == 0) logits[(size_t) t * kRouterExperts + e] = s;
+    }
+}
 
-    if (warp != 0) return;
-    int32_t* id_out = ids + (size_t) tok * 8;
-    float* w_out = weights + (size_t) tok * 8;
+__launch_bounds__(32)
+__global__ void router_256_top8_select_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids,
+                                              float* __restrict__ weights, int keep_k, float min_w) {
+    const int lane = (int) threadIdx.x;
+    const int tok = (int) blockIdx.x;
+    const float* lt = logits + (size_t) tok * kRouterExperts;
+    int32_t* id_out = ids + (size_t) tok * kRouterTopK;
+    float* w_out = weights + (size_t) tok * kRouterTopK;
+
     float values[8];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) values[i] = s_logits[lane + i * 32];
+    for (int i = 0; i < 8; ++i) values[i] = lt[lane + i * 32];
     float maximum = -INFINITY;
 #pragma unroll
     for (int i = 0; i < 8; ++i) maximum = fmaxf(maximum, values[i]);
@@ -325,8 +330,9 @@ __global__ void fused_router_bf16_256_top8_kernel(const float* __restrict__ x, c
         values[i] *= reciprocal;
         if (__isnanf(values[i])) values[i] = -FLT_MAX;
     }
-    float selected = 0.0f, selected_sum = 0.0f;
-    for (int rank = 0; rank < 8; ++rank) {
+    float selected = 0.0f;
+    int selected_id = -1;
+    for (int rank = 0; rank < kRouterTopK; ++rank) {
         float best = values[0];
         int expert = lane;
 #pragma unroll
@@ -339,26 +345,93 @@ __global__ void fused_router_bf16_256_top8_kernel(const float* __restrict__ x, c
             const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
             if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
         }
-        if ((expert & 31) == lane) {
-            values[expert / 32] = -INFINITY;
-            id_out[rank] = expert;
-            selected_sum += best;
-        }
-        if (rank == lane) selected = best;
+        if ((expert & 31) == lane) values[expert / 32] = -INFINITY;
+        if (rank == lane) { selected = best; selected_id = expert; }
     }
-    selected_sum = fmaxf(warp_sum(selected_sum), 6.103515625e-5f);
-    const float inverse_selected_sum = 1.0f / selected_sum;
-    if (lane < 8) w_out[lane] = selected * inverse_selected_sum;
+    float raw_sum = warp_sum(lane < kRouterTopK ? selected : 0.0f);
+    raw_sum = fmaxf(raw_sum, 6.103515625e-5f);
+    bool keep = lane < keep_k;
+    if (keep && min_w > 0.0f && lane >= 2) {
+        if (selected / raw_sum < min_w) keep = false;
+    }
+    const float kept_val = (lane < kRouterTopK && keep) ? selected : 0.0f;
+    const float norm_sum = fmaxf(warp_sum(kept_val), 6.103515625e-5f);
+    if (lane < kRouterTopK) {
+        id_out[lane] = keep ? selected_id : -1;
+        w_out[lane] = keep ? (selected / norm_sum) : 0.0f;
+    }
+}
+
+int env_route_topk() {
+    static const int k = [] {
+#ifdef _WIN32
+        char* s = nullptr;
+        size_t len = 0;
+        if (_dupenv_s(&s, &len, "BASALT_ROUTE_TOPK") != 0 || !s || !*s) {
+            std::free(s);
+            return kRouterTopK;
+        }
+        int v = std::atoi(s);
+        std::free(s);
+#else
+        const char* s = std::getenv("BASALT_ROUTE_TOPK");
+        if (!s || !*s) return kRouterTopK;
+        int v = std::atoi(s);
+#endif
+        return (v >= 2 && v <= kRouterTopK) ? v : kRouterTopK;
+    }();
+    return k;
+}
+
+float env_route_min_w() {
+    static const float mw = [] {
+#ifdef _WIN32
+        char* s = nullptr;
+        size_t len = 0;
+        if (_dupenv_s(&s, &len, "BASALT_ROUTE_MIN_W") != 0 || !s || !*s) {
+            std::free(s);
+            return 0.0f;
+        }
+        float v = (float) std::atof(s);
+        std::free(s);
+#else
+        const char* s = std::getenv("BASALT_ROUTE_MIN_W");
+        if (!s || !*s) return 0.0f;
+        float v = (float) std::atof(s);
+#endif
+        return (v > 0.0f && v < 0.5f) ? v : 0.0f;
+    }();
+    return mw;
 }
 }  // namespace
 
 void fused_router_bf16_256_top8_multi(const float* x, const uint16_t* w_bf16, float* logits,
-                                      int32_t* ids, float* weights, int n_tok, void* stream) {
+                                      int32_t* ids, float* weights, int n_tok, void* stream,
+                                      bool allow_prune) {
     if (!stream || n_tok < 1 || !x || !w_bf16 || !logits || !ids || !weights ||
         (((uintptr_t) x | (uintptr_t) w_bf16) & 15u) != 0)
         throw std::invalid_argument("fused_router_bf16_256_top8_multi: invalid arguments or alignment");
-    launch_pdl(fused_router_bf16_256_top8_kernel, dim3((unsigned) n_tok), dim3(256), 0,
-               static_cast<cudaStream_t>(stream), x, w_bf16, logits, ids, weights);
+    auto st = static_cast<cudaStream_t>(stream);
+    int off = 0;
+    while (off < n_tok) {
+        const int chunk = (n_tok - off) >= 8 ? 8 : (n_tok - off);
+        const float* xc = x + (size_t) off * kRouterHidden;
+        float* lc = logits + (size_t) off * kRouterExperts;
+        switch (chunk) {
+            case 1: launch_pdl(router_bf16_256_gemv_kernel<1>, dim3(kRouterGridBlocks), dim3(256), 0, st, xc, w_bf16, lc); break;
+            case 2: launch_pdl(router_bf16_256_gemv_kernel<2>, dim3(kRouterGridBlocks), dim3(256), 0, st, xc, w_bf16, lc); break;
+            case 3: launch_pdl(router_bf16_256_gemv_kernel<3>, dim3(kRouterGridBlocks), dim3(256), 0, st, xc, w_bf16, lc); break;
+            case 4: launch_pdl(router_bf16_256_gemv_kernel<4>, dim3(kRouterGridBlocks), dim3(256), 0, st, xc, w_bf16, lc); break;
+            case 5: launch_pdl(router_bf16_256_gemv_kernel<5>, dim3(kRouterGridBlocks), dim3(256), 0, st, xc, w_bf16, lc); break;
+            case 6: launch_pdl(router_bf16_256_gemv_kernel<6>, dim3(kRouterGridBlocks), dim3(256), 0, st, xc, w_bf16, lc); break;
+            case 7: launch_pdl(router_bf16_256_gemv_kernel<7>, dim3(kRouterGridBlocks), dim3(256), 0, st, xc, w_bf16, lc); break;
+            default: launch_pdl(router_bf16_256_gemv_kernel<8>, dim3(kRouterGridBlocks), dim3(256), 0, st, xc, w_bf16, lc); break;
+        }
+        off += chunk;
+    }
+    const int keep_k = allow_prune ? env_route_topk() : kRouterTopK;
+    const float min_w = allow_prune ? env_route_min_w() : 0.0f;
+    router_256_top8_select_kernel<<<(unsigned) n_tok, 32, 0, st>>>(logits, ids, weights, keep_k, min_w);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

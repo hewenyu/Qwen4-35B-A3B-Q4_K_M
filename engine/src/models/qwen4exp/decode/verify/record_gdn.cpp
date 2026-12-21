@@ -11,6 +11,20 @@
 namespace basalt::core {
 using namespace verify_detail;
 
+namespace {
+
+// Rationale: .agents/notes/implemented/feature/2026-12-21-sm89-kernel-tuning-windows-webui-modelscope.md
+bool prefer_dense_tc_pair(int device) {
+    constexpr int kMinSmsForDenseTcPair = 58;
+    if (const char* e = std::getenv("BASALT_GDN_PAIR")) return e[0] != '0';
+    if (BASALT_CUDA_CC >= 90) return true;
+    int sms = 0;
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
+    return sms >= kMinSmsForDenseTcPair;
+}
+
+}  // namespace
+
 bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, bool gs_split) {
     using namespace basalt::kernels;
     const int n = T;
@@ -58,13 +72,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         // the gates in one launch, qkv + z (z forked on sh_cs_ on sm_89 beside gates + qkv + recurrence), the
         // segmented split recurrence (a one-row segment writes its state back in place) and the gated norm with the
         // output's q8_1, then the out projection
-        const bool want_pair = [&] {
-            if (const char* e = std::getenv("BASALT_GDN_PAIR")) return e[0] != '0';
-            if (BASALT_CUDA_CC >= 90) return true;
-            int sms = 0;
-            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, v_.device_);
-            return sms >= 96;   // RTX 4090 (128 SMs) / 6000 Ada win with dense_tc_pair; 56-SM 4070S prefers z_fork
-        }();
+        const bool want_pair = prefer_dense_tc_pair(v_.device_);
         const bool pair_ok = want_pair &&
                              kernels::dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
                              ((uintptr_t) wqkv->native_data & 15) == 0 && ((uintptr_t) wg->native_data & 15) == 0;
@@ -104,16 +112,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     // conv, gates, recurrence, gated norm and the output's q8_1 in dec_gdn_rec's one or two launches; at
     // 2/3 the z projection runs on the side stream beside the recurrence (gdn_window.hpp)
     {
-    // a batch window may take the fused recurrence where the qkv and z projections are one pair launch.
-    // on sm_89 (no sm_90+ dec_gdn_rec cluster kernel), forking z on the side stream beside dec_gdn_rec_split
-    // beats serializing dense_tc_pair ahead of dec_gdn_rec_split.
-    const bool want_pair = [&] {
-        if (const char* e = std::getenv("BASALT_GDN_PAIR")) return e[0] != '0';
-        if (BASALT_CUDA_CC >= 90) return true;
-        int sms = 0;
-        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, v_.device_);
-        return sms >= 96;   // RTX 4090 (128 SMs) / 6000 Ada win with dense_tc_pair; 56-SM 4070S prefers z_fork
-    }();
+    const bool want_pair = prefer_dense_tc_pair(v_.device_);
     const bool pair_ok = want_pair &&
                          kernels::dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
                          ((uintptr_t) wqkv->native_data & 15) == 0 && ((uintptr_t) wg->native_data & 15) == 0;

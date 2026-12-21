@@ -1079,11 +1079,13 @@ __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const i
     if (tid < n) {
         eid = ids[tid];
         s_ids[tid] = eid;
-        const int32_t slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
-        if (slot < 0) {
-            atomicOr(&s_bad, 1);
-        } else {
-            s_ptr[tid] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+        if (eid >= 0) {
+            const int32_t slot = eid < n_expert ? res[eid] : -1;
+            if (slot < 0) {
+                atomicOr(&s_bad, 1);
+            } else {
+                s_ptr[tid] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+            }
         }
     }
     __syncthreads();
@@ -1099,7 +1101,8 @@ __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const i
     int first_j = tid;
     int rank_in_group = 0;
     int count_same = 0;
-    if (tid < n) {
+    const bool active = tid < n && eid >= 0;
+    if (active) {
         for (int j = 0; j < n; ++j) {
             if (s_ids[j] == eid) {
                 if (j < first_j) first_j = j;
@@ -1107,10 +1110,10 @@ __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const i
                 ++count_same;
             }
         }
-        const bool is_first = (first_j == tid);
-        s_first[tid] = is_first ? 1 : 0;
-        s_cnt[tid] = is_first ? count_same : 0;
     }
+    const bool is_first = active && (first_j == tid);
+    s_first[tid] = is_first ? 1 : 0;
+    s_cnt[tid] = is_first ? count_same : 0;
     __syncthreads();
 
     int32_t* counts = pl;
@@ -1121,7 +1124,7 @@ __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const i
     unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
     int32_t* start2 = pl + ptr_off + 4 * capx;
 
-    if (tid < n && first_j == tid) {
+    if (is_first) {
         int grp_idx = 0;
         int ent_start = 0;
         for (int j = 0; j < tid; ++j) {
@@ -1134,18 +1137,21 @@ __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const i
     }
     __syncthreads();
 
-    if (tid < n) {
+    if (active) {
         const int out_idx = s_gstart[first_j] + rank_in_group;
         dst[out_idx] = tid;
         tok[out_idx] = tid / k;
     }
     if (tid == 0) {
-        int groups = 0;
-        for (int j = 0; j < n; ++j) groups += s_first[j];
-        start[groups] = n;
-        start2[0] = n;
+        int groups = 0, total_ent = 0;
+        for (int j = 0; j < n; ++j) {
+            groups += s_first[j];
+            total_ent += s_cnt[j];
+        }
+        start[groups] = total_ent;
+        start2[0] = total_ent;
         counts[0] = groups;
-        counts[1] = n;
+        counts[1] = total_ent;
         counts[2] = 0;
         if (skip != nullptr) {
             __threadfence();
@@ -1180,8 +1186,9 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
                                                                 volatile uint32_t* plan_err) {
     const int lane = (int) threadIdx.x;
     const int32_t eid = lane < n ? ids[lane] : -1;
-    const int32_t slot = (lane < n && eid >= 0 && eid < n_expert) ? res[eid] : -1;
-    if (__ballot_sync(0xffffffffu, lane < n && slot < 0) != 0u) {
+    const bool active = lane < n && eid >= 0;
+    const int32_t slot = (active && eid < n_expert) ? res[eid] : -1;
+    if (__ballot_sync(0xffffffffu, active && slot < 0) != 0u) {
         if (lane == 0 && skip != nullptr) *skip = 0;
         if (lane == 0 && skip == nullptr) {
             pl[0] = 0; pl[1] = 0; pl[2] = 0;
@@ -1189,20 +1196,22 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
         }
         return;
     }
-    unsigned same = __ballot_sync(0xffffffffu, lane < n);
+    const unsigned actives = __ballot_sync(0xffffffffu, active);
+    unsigned same = actives;
 #pragma unroll
     for (int bit = 0; bit < 10; ++bit) {
-        const unsigned set = __ballot_sync(0xffffffffu, (eid >> bit) & 1);
-        same &= ((eid >> bit) & 1) ? set : ~set;
+        const unsigned set = __ballot_sync(0xffffffffu, active && (((eid >> bit) & 1) != 0));
+        same &= (active && (((eid >> bit) & 1) != 0)) ? set : ~set;
     }
-    const int first = lane < n ? __ffs(same) - 1 : 32;
-    const bool is_first = lane < n && first == lane;
+    same = active ? same : 0u;
+    const int first = active ? (__ffs(same) - 1) : 32;
+    const bool is_first = active && (first == lane);
     const unsigned firsts = __ballot_sync(0xffffffffu, is_first);
     int ent = 0;
 #pragma unroll
     for (int i = 0; i < 32; ++i) {
         const int fi = __shfl_sync(0xffffffffu, first, i);
-        ent += (i < n && fi < first) ? 1 : 0;
+        ent += (fi < first) ? 1 : 0;
     }
     int32_t* counts = pl;
     int32_t* start = pl + 4;
@@ -1216,17 +1225,18 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
         ptr[grp] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
         start[grp] = ent;
     }
-    if (lane < n) {
+    if (active) {
         const int at = ent + __popc(same & ((1u << lane) - 1u));
         dst[at] = lane;
         tok[at] = lane / k;
     }
     if (lane == 0) {
         const int groups = __popc(firsts);
-        start[groups] = n;
-        start2[0] = n;
+        const int total_ent = __popc(actives);
+        start[groups] = total_ent;
+        start2[0] = total_ent;
         counts[0] = groups;
-        counts[1] = n;
+        counts[1] = total_ent;
         counts[2] = 0;
         if (skip != nullptr) {
             __threadfence();

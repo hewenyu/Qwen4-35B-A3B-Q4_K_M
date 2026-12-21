@@ -695,11 +695,12 @@ __device__ void hc_up_tma(UpSlice sl, char* smem, uint16_t* sc, const CUtensorMa
 }
 
 // Cooperative cp.async.cg equivalent of hc_up_tma for sm_80/sm_89 (all THREADS participate).
+// Consecutive threads walk k (16-byte chunks within one row) so each warp issues coalesced 128-byte bursts.
 __device__ void hc_up_cp(const HcFusedArgs& a, UpSlice sl, int tid, char* smem, uint16_t* sc) {
-    constexpr int NK = LR / 16;   // 20 16-byte k-chunks
-    for (int idx = tid; idx < NK * HC * UPCM_SL; idx += THREADS) {
-        const int k = idx / (HC * UPCM_SL);
-        const int slot = idx - k * (HC * UPCM_SL);
+    constexpr int NK = LR / 16;
+    for (int idx = tid; idx < HC * UPCM_SL * NK; idx += THREADS) {
+        const int slot = idx / NK;
+        const int k = idx - slot * NK;
         const int c = slot / UPCM_SL;
         const int dd = slot - c * UPCM_SL;
         char* dst = smem + k * UPCM_CH + slot * 16;

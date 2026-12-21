@@ -292,7 +292,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
             PdlScope ps(pdl);   // after the hc read's last kernel (the fork adds no node on this stream)
             if (N == 2048 && NE == 256 && K == 8 && (((uintptr_t) v_.mixed_ | (uintptr_t) w_router->data) & 15u) == 0) {
                 fused_router_bf16_256_top8_multi(v_.mixed_, (const uint16_t*) w_router->data, v_.logits_,
-                                                 v_.ids_, v_.w_, n, cs);
+                                                 v_.ids_, v_.w_, n, cs, !dm && v_.ar_on());
             } else {
                 bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_, NE, N,
                                           NE, n, cs);

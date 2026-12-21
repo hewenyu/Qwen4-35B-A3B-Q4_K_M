@@ -41,9 +41,10 @@ __global__ void combine(const float* __restrict__ parts, const float* __restrict
     parts += tk * k * n_embd; weights += tk * k; if (shared) shared += tk * n_embd; output += tk * n_embd;
     const int64_t col = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (col >= n_embd) return;
-    float sum = parts[col] * weights[0];
-    for (int expert = 1; expert < k; ++expert) {
-        sum += parts[int64_t(expert) * n_embd + col] * weights[expert];
+    float sum = 0.0f;
+    for (int expert = 0; expert < k; ++expert) {
+        const float w = weights[expert];
+        if (w != 0.0f) sum += parts[int64_t(expert) * n_embd + col] * w;
     }
     if (shared) sum += shared[col];
     output[col] = sum;
