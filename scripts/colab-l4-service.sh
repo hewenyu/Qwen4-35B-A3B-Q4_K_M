@@ -561,6 +561,7 @@ run_watchdog() {
     echo "[watchdog] Starting persistent Colab L4 keepalive & auto-recovery for '${session}' (interval=${interval_s}s)"
     while true; do
         local healthy=0
+        local need_bootstrap=0
         if [[ -f "${ep_file}" ]]; then
             local url
             url="$(jq -r '.anthropic_base_url // ""' "${ep_file}")"
@@ -569,6 +570,8 @@ run_watchdog() {
                 # Lightweight Colab kernel heartbeat to prevent idle VM reclamation
                 printf 'print("HB_OK")\n' | colab_cmd exec -s "${session}" --timeout 20 >/dev/null 2>&1 || true
             fi
+        else
+            need_bootstrap=1
         fi
 
         if [[ "${healthy}" == "1" ]]; then
@@ -576,17 +579,18 @@ run_watchdog() {
             echo "[watchdog] $(date -u +%H:%M:%SZ) ${session} HEALTHY"
         else
             fails=$((fails + 1))
-            echo "[watchdog] $(date -u +%H:%M:%SZ) ${session} probe failed (${fails}/2)"
-            if [[ "${fails}" -ge 2 ]]; then
-                echo "[watchdog] $(date -u +%H:%M:%SZ) Re-provisioning '${session}'..."
-                if ensure_colab_session "${session}" && \
-                   ensure_drive_mounted "${session}" "${COLAB_MOUNT_DRIVE}" && \
-                   deploy_cpp_node "${session}" "${key}" "${parallel}" "${kv_mode}" "${CF_TUNNEL_TOKEN}" "${CF_PUBLIC_URL}" "${COLAB_MOUNT_DRIVE}" "${COLAB_DRIVE_DIR}" "false" "${pool_url}"; then
+            if [[ "${need_bootstrap}" == "1" || "${fails}" -ge 2 ]]; then
+                echo "[watchdog] $(date -u +%H:%M:%SZ) Provisioning/recovering '${session}'..."
+                if (COLAB_MAX_ASSIGN_ATTEMPTS=3 ensure_colab_session "${session}" && \
+                    ensure_drive_mounted "${session}" "${COLAB_MOUNT_DRIVE}" && \
+                    deploy_cpp_node "${session}" "${key}" "${parallel}" "${kv_mode}" "${CF_TUNNEL_TOKEN}" "${CF_PUBLIC_URL}" "${COLAB_MOUNT_DRIVE}" "${COLAB_DRIVE_DIR}" "false" "${pool_url}"); then
                     fails=0
                     echo "[watchdog] $(date -u +%H:%M:%SZ) Recovery succeeded for '${session}'!"
                 else
-                    echo "[watchdog] $(date -u +%H:%M:%SZ) Recovery attempt failed; retrying next cycle." >&2
+                    echo "[watchdog] $(date -u +%H:%M:%SZ) Colab L4 busy or recovery failed; retrying in ${interval_s}s." >&2
                 fi
+            else
+                echo "[watchdog] $(date -u +%H:%M:%SZ) ${session} probe failed (${fails}/2); rechecking next cycle."
             fi
         fi
         sleep "${interval_s}"
