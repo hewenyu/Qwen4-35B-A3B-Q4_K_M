@@ -58,7 +58,7 @@ jobs:
           $env:PATH = "$env:CUDA_PATH\bin;$env:CUDA_PATH\bin\x64;$env:PATH"
           cmake -S engine -B build-engine -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
-            -DCMAKE_CUDA_ARCHITECTURES=$env:CUDA_ARCH `
+            "-DCMAKE_CUDA_ARCHITECTURES=$($env:CUDA_ARCH)" `
             -DBASALT_MODELS=qwen4exp `
             -DBUILD_TESTING=OFF
           cmake --build build-engine --target basalt --parallel

@@ -9,7 +9,7 @@
 面向 **Google Colab NVIDIA L4 (`sm_89`, 24 GB)** 与 Ada GPU 的 **纯 C++20 / CUDA 全源码自包含、零 Python 运行时** `Qwen4-35B-A3B` 上游推理节点，可直接作为你上层调度网关的 Anthropic 上游后端：
 
 - **全栈纯 C++20 / CUDA（零 Python、零外部三方库）**：仓库包含底层 C++/CUDA 引擎源码（`engine/`，`Basalt-Ada` `sm_89` + `qwen4exp` + `DFlash2`）与上层 C++20 服务端源码（`cpp/`，`qwen4-gateway`，Linux 仅链接系统库与 `pthread`，Windows 仅链接系统内置 `WinSock2`/`WinHTTP`/`BCrypt`/`Shell32`），通过系统管道直连 `basalt --serve`，内置 `BASALTMF` v2 校验器与原生 Qwen4 BPE 编解码器。
-- **完整 Anthropic Messages API**：原生实现 `POST /v1/messages`（流式 SSE 与非流式、`thinking` 思考块、`tool_use`/`tool_result`/`tool_choice`、`stop_sequences`）、`POST /v1/messages/count_tokens`、`GET /v1/models`、`/health` 与 `/v1/status`。
+- **完整 Anthropic Messages API + 可控思考开关**：原生实现 `POST /v1/messages`（流式 SSE 与非流式、`thinking` 思考块、`tool_use`/`tool_result`/`tool_choice`、`stop_sequences`）、`POST /v1/messages/count_tokens`、`GET /v1/models`、`/health` 与 `/v1/status`。默认 `BASALT_THINKING_MODE=off`（可配置 `off|auto|on`），屏蔽客户端 `adaptive` 思考膨胀，直出代码与工具调用，专为高速执行层（Executor）设计。
 - **单 API Key 鉴权 + Cloudflare Tunnel 常驻保活**：单实例只需配置一把上游 API Key（`x-api-key` / `Authorization: Bearer`，SHA-256 常量时间校验），配合 [scripts/colab-l4-service.sh](scripts/colab-l4-service.sh) 提供 Cloudflare Tunnel 公网透传与 12 秒快抢 / 60 秒保活 Watchdog。
 
 ---
@@ -22,9 +22,23 @@
 |---|---|
 | 显存专家常驻 | `10,240 / 10,240` (`100.0%`, `18.2 GiB`) 全部常驻显存 |
 | 默认上下文窗口 | `262,144` tokens (256K，最高支持 `1M`) |
-| 单流 100% 无损生成 | `119–148.8 tok/s`（`q4_0` + `DFlash2` `--spec 8`，详见 [docs/benchmarks.md](docs/benchmarks.md)） |
+| 单流 100% 无损生成 | `119–148.8 tok/s` 冷启动 · **`139–196 tok/s`** 多轮缓存命中（`123K` 长上下文实测 `139.0 tok/s`，`q4_0` + `DFlash2` `--spec 8`，详见 [docs/benchmarks.md](docs/benchmarks.md)） |
 | 单流 Turbo (`BASALT_ROUTE_TOPK=5`) | `131–140.3 tok/s` |
-| 8 路并发聚合吞吐 | `183.9 tok/s`（100% 无损） · `203.4 tok/s`（`BASALT_ROUTE_TOPK=5`，`--parallel 8 --kv int8`） |
+| 8 路并发聚合吞吐 | `183.9 tok/s`（100% 无损，HTTP+SSE `160.4 tok/s`） · `203.4 tok/s`（`BASALT_ROUTE_TOPK=5`，`--parallel 8 --kv int8`） |
+
+---
+
+## 推荐 Agent Harness 与能力评测
+
+完整三方 Harness 对比与五维能力边界报告见 **[docs/agent-evaluation.md](docs/agent-evaluation.md)**，接入配置手册见 **[docs/cookbook/claude-code-and-pi-harness.md](docs/cookbook/claude-code-and-pi-harness.md)**：
+
+| Harness | 推荐定位 | 实测表现（Colab L4 `thinking=off` / `low`） |
+|---|---|---|
+| **[Claude Code](https://docs.anthropic.com/en/docs/claude-code/overview)** | **推荐主力（军师主控 + Qwen4 执行子代理）** | 5 文件 C++20 KV/WAL 与 7,001 行 20 文件仓库均 `0` 工具错误 100% 通过；配合军师 Todo 拆解与 `BASALT_THINKING_MODE=off`，异步 DAG 实测 `18/18` 全过 |
+| **[`pi`](https://github.com/badlogic/pi-mono/tree/main/packages/coding-agent)** (`@mariozechner/pi-coding-agent`) | **推荐轻量极速执行器** | 极低系统提示词开销，暖态 `192–196 tok/s`（前缀命中 `99.8%`）；配合军师方案 `102.55s`、`0` 工具错误、`19/19`（含全部隐藏对抗测试）100% 通过 |
+| **[`omp`](https://omp.sh/)** (`19.8.6`) | 不推荐 | `--thinking low` 易陷入过度思考超时，`--thinking off` 出现多次 `edit` 匹配失败与异步缺陷 |
+
+> **最佳实践**：用强模型（如 `GLM-5.3`）做“军师”负责 Plan Mode、架构拆解与 TodoList（单步控制在 `200–600` 行 / `2–5` 文件 + 明确测试命令），将 `Qwen4-35B-A3B`（默认 `BASALT_THINKING_MODE=off`）作为高速执行层，可稳定串联完成 **`2,000–3,000+` 行**工程任务；连续 2 轮同一测试未过时交回军师诊断。
 
 ---
 
@@ -94,6 +108,8 @@ make up
 - **系统架构（纯 C++20 零依赖上游节点）**：[docs/architecture.md](docs/architecture.md)
 - **环境变量与硬件预设字典**：[docs/configuration.md](docs/configuration.md)
 - **Colab L4 实测性能基准**：[docs/benchmarks.md](docs/benchmarks.md)
+- **Agent Harness 评测与能力边界报告（Claude Code / `pi` / `omp`）**：[docs/agent-evaluation.md](docs/agent-evaluation.md)
+- **Claude Code（军师+执行层）与 `pi` 接入指南**：[docs/cookbook/claude-code-and-pi-harness.md](docs/cookbook/claude-code-and-pi-harness.md)
 - **Colab L4 + CF Tunnel + Watchdog 手册**：[docs/cookbook/deploy-colab-l4-tunnel.md](docs/cookbook/deploy-colab-l4-tunnel.md)
 - **RTX 4090 / 4080 / L4 部署手册**：[docs/cookbook/deploy-rtx4090-and-l4.md](docs/cookbook/deploy-rtx4090-and-l4.md)
 - **`.basalt` 模型包说明**：[docs/cookbook/build-basalt-pack.md](docs/cookbook/build-basalt-pack.md)

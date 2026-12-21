@@ -33,11 +33,13 @@ The vendored `engine/` runs coalesced `hc_up_cp`, `q6k_vhead` 2-bit INT8 Tensor 
 | Mode | KV | Spec / Batch | Round Latency | Measured Speed | Notes |
 |---|---|---|---:|---:|---|
 | Upstream `45fdef3656` reference | `k8v4` | `--spec 8` (`parallel=1`) | `31.21 ms` | `70–103.8 tok/s` | Full `248K` Q6_K DFlash2 head (`5.11 ms`), uncoalesced `hc_up_cp`, 4-block router |
-| Lossless single-stream | `q4_0` | `--spec 8` (`parallel=1`) | `21.34 ms` (-32%) | `119.0–148.8 tok/s` | `q6k_vhead` (-61%), `Dflash2Head::Listed` (-42%), `qsaf_wide` (-23%), `dense_tc_pair` |
+| Lossless single-stream | `q4_0` | `--spec 8` (`parallel=1`) | `21.34 ms` (-32%) | `119.0–148.8 tok/s` (`139–196 tok/s` warm multi-turn) | `q6k_vhead` (-61%), `Dflash2Head::Listed` (-42%), `qsaf_wide` (-23%), `dense_tc_pair`; `142.6 tok/s` cold HTTP & `139.0 tok/s` at `122.8K` ctx under `BASALT_THINKING_MODE=off` |
 | Turbo single-stream (`BASALT_ROUTE_TOPK=5`) | `q4_0` | `--spec 8` (`parallel=1`) | `19.41 ms` (-38%) | `131.1–140.3 tok/s` | Top-5 of 8 routed experts (`ar_on()` all-resident VRAM path) |
 | Lossless 4-way batch | `int8` | `--batch 4 --spec 0` | — | `138.9 tok/s` (`34.7/slot`) | 4 concurrent prompts (`1,024` tok in `7.37s`) |
-| Lossless 8-way batch | `int8` | `--batch 8 --spec 0` | — | `183.9 tok/s` (`23.0/slot`) | 8 concurrent prompts (`2,048` tok in `11.13s`); 256K 8-way HTTP stress test passed 8/8 |
+| Lossless 8-way batch | `int8` | `--batch 8 --spec 0` | — | `183.9 tok/s` (`23.0/slot`) | 8 concurrent prompts (`2,048` tok in `11.13s`); 256K 8-way HTTP stress test passed 8/8 (`160.4 tok/s` HTTP+SSE) |
 | Turbo 8-way batch (`BASALT_ROUTE_TOPK=5`) | `int8` | `--batch 8 --spec 0` | — | `203.4 tok/s` (`25.4/slot`) | 8 concurrent prompts (`1,788` tok in `8.79s`) |
+
+For live **Claude Code vs `pi` vs `omp`** coding harness benchmarks and 5-dimension capability probes, see [docs/agent-evaluation.md](agent-evaluation.md).
 
 ### Single-stream feature & long-context breakdown
 
