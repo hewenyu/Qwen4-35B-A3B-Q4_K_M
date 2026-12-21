@@ -103,7 +103,28 @@ size_t partial_suffix_len(std::string_view buf, std::string_view marker) {
 
 }  // namespace
 
-RenderedPrompt render_anthropic_to_qwen4(const Json& req, std::string_view default_effort) {
+std::optional<ThinkingMode> parse_thinking_mode(std::string_view raw) {
+    std::string s = to_lower(trim(raw));
+    if (s.empty() || s == "off" || s == "none" || s == "disabled" || s == "false" || s == "0") {
+        return ThinkingMode::Off;
+    }
+    if (s == "auto") return ThinkingMode::Auto;
+    if (s == "on" || s == "enabled" || s == "true" || s == "1") return ThinkingMode::On;
+    return std::nullopt;
+}
+
+std::string_view to_string(ThinkingMode mode) {
+    switch (mode) {
+        case ThinkingMode::Off: return "off";
+        case ThinkingMode::Auto: return "auto";
+        case ThinkingMode::On: return "on";
+    }
+    return "off";
+}
+
+RenderedPrompt render_anthropic_to_qwen4(const Json& req,
+                                         std::string_view default_effort,
+                                         ThinkingMode thinking_mode) {
     if (!req.is_object()) {
         throw std::invalid_argument("Request body must be a JSON object");
     }
@@ -134,37 +155,45 @@ RenderedPrompt render_anthropic_to_qwen4(const Json& req, std::string_view defau
         }
     }
 
-    // Parse thinking / reasoning effort
-    bool enable_thinking = false;
+    bool enable_thinking = (thinking_mode == ThinkingMode::On);
     std::string effort = to_lower(default_effort);
-    if (const Json* thinking = req.find("thinking"); thinking && thinking->is_object()) {
-        std::string ttype = to_lower(thinking->at("type").as_string());
-        if (ttype == "enabled" || ttype == "adaptive") {
-            enable_thinking = true;
-            int64_t budget = thinking->at("budget_tokens").as_int(0);
-            if (budget > 0) {
-                effort = budget <= 2048 ? "low" : (budget <= 8192 ? "medium" : "xhigh");
-            }
-        } else if (ttype == "disabled") {
-            enable_thinking = false;
-        }
-    } else if (!effort.empty() && effort != "none" && effort != "off") {
-        enable_thinking = true;
-    }
-
-    if (const Json* oc = req.find("output_config"); oc && oc->is_object()) {
-        std::string e = to_lower(oc->at("effort").as_string());
-        if (!e.empty()) {
-            if (e == "none" || e == "off") {
-                enable_thinking = false;
-            } else {
+    if (thinking_mode == ThinkingMode::Off) {
+        enable_thinking = false;
+        effort.clear();
+    } else {
+        if (const Json* thinking = req.find("thinking"); thinking && thinking->is_object()) {
+            std::string ttype = to_lower(thinking->at("type").as_string());
+            if (ttype == "enabled" || ttype == "adaptive") {
                 enable_thinking = true;
-                effort = e;
+                int64_t budget = thinking->at("budget_tokens").as_int(0);
+                if (budget > 0) {
+                    effort = budget <= 2048 ? "low" : (budget <= 8192 ? "medium" : "xhigh");
+                } else if (effort.empty()) {
+                    effort = "low";
+                }
+            } else if (ttype == "disabled") {
+                enable_thinking = false;
+            }
+        } else if (!effort.empty() && effort != "none" && effort != "off") {
+            enable_thinking = true;
+        }
+
+        if (const Json* oc = req.find("output_config"); oc && oc->is_object()) {
+            std::string e = to_lower(oc->at("effort").as_string());
+            if (!e.empty()) {
+                if (e == "none" || e == "off") {
+                    enable_thinking = false;
+                } else {
+                    enable_thinking = true;
+                    effort = e;
+                }
             }
         }
-    }
-    if (effort == "high" || effort == "max" || effort.empty()) {
-        effort = "xhigh";
+        if (effort == "high" || effort == "max") {
+            effort = "xhigh";
+        } else if (effort.empty()) {
+            effort = "low";
+        }
     }
     out.thinking_enabled = enable_thinking;
 

@@ -49,6 +49,7 @@ struct EngineLaunchOptions {
     std::string vision_mode;
     int parallel_slots = 1;
     std::string default_reasoning_effort;
+    std::string thinking_mode = "off";
 };
 
 const std::vector<HardwarePreset>& preset_registry();

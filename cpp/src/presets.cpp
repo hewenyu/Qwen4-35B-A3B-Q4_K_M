@@ -243,6 +243,7 @@ EngineLaunchOptions launch_options_from_env() {
         opts.parallel_slots = static_cast<int>(*par);
     }
     opts.default_reasoning_effort = env_str("BASALT_REASONING_EFFORT", "");
+    opts.thinking_mode = env_str("BASALT_THINKING_MODE", "off");
     return opts;
 }
 

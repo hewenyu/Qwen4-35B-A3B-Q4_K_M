@@ -322,10 +322,39 @@ void test_qwen4_protocol_and_stream_parser() {
         "messages": [{"role": "user", "content": "Weather in Tokyo?"}]
     })");
 
-    auto rendered = qwen4::render_anthropic_to_qwen4(req);
-    CHECK(rendered.thinking_enabled, "thinking enabled");
+    auto rendered = qwen4::render_anthropic_to_qwen4(req, "", qwen4::ThinkingMode::Auto);
+    CHECK(rendered.thinking_enabled, "thinking enabled under auto");
     CHECK(rendered.text.find("<tools>") != std::string::npos, "tools block present");
     CHECK(rendered.text.find("<|im_start|>assistant\n<think>\n") != std::string::npos, "assistant think opener");
+
+    CHECK(qwen4::parse_thinking_mode("off") == qwen4::ThinkingMode::Off, "parse off");
+    CHECK(qwen4::parse_thinking_mode("auto") == qwen4::ThinkingMode::Auto, "parse auto");
+    CHECK(qwen4::parse_thinking_mode("on") == qwen4::ThinkingMode::On, "parse on");
+    CHECK(!qwen4::parse_thinking_mode("bogus").has_value(), "reject invalid thinking mode");
+
+    auto adaptive_req = qwen4::parse_json(R"({
+        "model": "Qwen4-35B-A3B",
+        "max_tokens": 256,
+        "thinking": {"type": "adaptive"},
+        "messages": [{"role": "user", "content": "Write foo()."}]
+    })");
+    auto off_rendered = qwen4::render_anthropic_to_qwen4(adaptive_req, "", qwen4::ThinkingMode::Off);
+    CHECK(!off_rendered.thinking_enabled, "ThinkingMode::Off overrides adaptive thinking");
+    CHECK(off_rendered.text.find("<|im_start|>assistant\n<think>\n\n</think>\n\n") != std::string::npos,
+          "ThinkingMode::Off closes empty think block");
+
+    auto auto_adaptive = qwen4::render_anthropic_to_qwen4(adaptive_req, "", qwen4::ThinkingMode::Auto);
+    CHECK(auto_adaptive.thinking_enabled, "ThinkingMode::Auto enables adaptive thinking");
+    CHECK(auto_adaptive.text.find("Reasoning effort is set to low.") != std::string::npos,
+          "ThinkingMode::Auto defaults adaptive without effort to low");
+
+    auto plain_req = qwen4::parse_json(R"({
+        "model": "Qwen4-35B-A3B",
+        "max_tokens": 256,
+        "messages": [{"role": "user", "content": "Hi"}]
+    })");
+    auto on_rendered = qwen4::render_anthropic_to_qwen4(plain_req, "", qwen4::ThinkingMode::On);
+    CHECK(on_rendered.thinking_enabled, "ThinkingMode::On forces thinking on plain request");
 
     const std::string sim =
         "Let me check.\n</think>\n\nSure!\n<tool_call>\n<function=get_weather>\n"
@@ -375,6 +404,29 @@ void test_end_to_end_upstream_anthropic_node() {
     cfg.host = "127.0.0.1";
     cfg.port = 0;
     cfg.api_key = "sk-upstream-secret";
+    CHECK(cfg.thinking_mode == qwen4::ThinkingMode::Off, "GatewayServerConfig defaults to ThinkingMode::Off");
+
+    {
+        qwen4::HttpServer off_srv(cfg, eng);
+        CHECK(off_srv.start(&err), "default-off server start: " + err);
+        const int off_port = off_srv.bound_port();
+        auto r_st = http_call(off_port, "GET", "/v1/status", "", "sk-upstream-secret");
+        CHECK(r_st.status == 200, "/v1/status 200");
+        CHECK(qwen4::parse_json(r_st.body).at("thinking_mode").as_string() == "off",
+              "/v1/status reports thinking_mode=off");
+        auto r_no_think = http_call(
+            off_port, "POST", "/v1/messages",
+            R"({"model":"Qwen4-35B-A3B","max_tokens":128,"thinking":{"type":"adaptive"},)"
+            R"("messages":[{"role":"user","content":"Hello"}]})",
+            "sk-upstream-secret");
+        CHECK(r_no_think.status == 200, "thinking_mode=off adaptive request 200");
+        auto ntj = qwen4::parse_json(r_no_think.body);
+        CHECK(ntj.at("content").size() == 1 && ntj.at("content").as_array()[0].at("type").as_string() == "text",
+              "thinking_mode=off emits direct text without thinking block");
+        off_srv.stop();
+    }
+
+    cfg.thinking_mode = qwen4::ThinkingMode::Auto;
     qwen4::HttpServer srv(cfg, eng);
     CHECK(srv.start(&err), "server start: " + err);
     const int port = srv.bound_port();

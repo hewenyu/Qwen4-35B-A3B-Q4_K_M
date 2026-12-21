@@ -36,7 +36,18 @@ struct RenderedPrompt {
     std::string session_affinity_key;
 };
 
-RenderedPrompt render_anthropic_to_qwen4(const Json& req, std::string_view default_effort = "");
+enum class ThinkingMode {
+    Off,
+    Auto,
+    On,
+};
+
+std::optional<ThinkingMode> parse_thinking_mode(std::string_view raw);
+std::string_view to_string(ThinkingMode mode);
+
+RenderedPrompt render_anthropic_to_qwen4(const Json& req,
+                                         std::string_view default_effort = "",
+                                         ThinkingMode thinking_mode = ThinkingMode::Auto);
 
 struct StreamEvent {
     enum class Kind {

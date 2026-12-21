@@ -12,6 +12,7 @@
 
 #include "qwen4/basalt_engine.hpp"
 #include "qwen4/model_downloader.hpp"
+#include "qwen4/qwen4_protocol.hpp"
 
 namespace qwen4 {
 
@@ -30,6 +31,7 @@ struct GatewayServerConfig {
     int port = 18080;
     std::string api_key;
     std::string default_reasoning_effort;
+    ThinkingMode thinking_mode = ThinkingMode::Off;
     std::string model_alias = "Qwen4-35B-A3B";
     bool enable_webui = false;
     std::string models_dir;

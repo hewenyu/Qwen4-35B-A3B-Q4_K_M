@@ -596,6 +596,7 @@ void HttpServer::handle_ui_state(SocketHandle fd, const HttpRequest& req) {
     res["kv_mode"] = opts.kv_mode.empty() ? preset.kv_mode : opts.kv_mode;
     res["parallel_slots"] = opts.parallel_slots;
     res["max_context"] = opts.max_context.value_or(preset.max_context);
+    res["thinking_mode"] = std::string(to_string(config_.thinking_mode));
     res["api_key_configured"] = !expected_key_hash_.empty();
     res["total_requests"] = st.total_requests;
     res["inflight_requests"] = st.inflight_requests;
@@ -783,6 +784,7 @@ void HttpServer::handle_status(SocketHandle fd, const HttpRequest& req) {
     res["model"] = engine_->model_alias();
     res["preset"] = engine_->preset().name;
     res["max_context"] = st.max_context;
+    res["thinking_mode"] = std::string(to_string(config_.thinking_mode));
     res["parallel_slots"] = st.parallel_slots;
     res["inflight_requests"] = st.inflight_requests;
     res["total_requests"] = st.total_requests;
@@ -827,7 +829,8 @@ void HttpServer::handle_count_tokens(SocketHandle fd, const HttpRequest& req) {
         return;
     }
     try {
-        RenderedPrompt rendered = render_anthropic_to_qwen4(body, config_.default_reasoning_effort);
+        RenderedPrompt rendered =
+            render_anthropic_to_qwen4(body, config_.default_reasoning_effort, config_.thinking_mode);
         Json resp = Json::object();
         resp["input_tokens"] = engine_->count_tokens(rendered.text);
         send_json(fd, 200, resp);
@@ -851,7 +854,7 @@ void HttpServer::handle_messages(SocketHandle fd, const HttpRequest& req) {
 
     RenderedPrompt rendered;
     try {
-        rendered = render_anthropic_to_qwen4(body, config_.default_reasoning_effort);
+        rendered = render_anthropic_to_qwen4(body, config_.default_reasoning_effort, config_.thinking_mode);
     } catch (const std::exception& exc) {
         send_anthropic_error(fd, 400, "invalid_request_error", exc.what());
         return;

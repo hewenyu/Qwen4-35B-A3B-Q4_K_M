@@ -20,7 +20,6 @@ jobs:
     env:
       CUDA_ARCH: ${{ github.event.inputs.cuda_arch || '89' }}
       CUDA_VERSION: "13.0.2"
-      CUDA_INSTALLER_URL: "https://developer.download.nvidia.com/compute/cuda/13.0.2/network_installers/cuda_13.0.2_windows_network.exe"
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v13.0"
 
     steps:
@@ -39,29 +38,16 @@ jobs:
           cmake --build build-gateway --parallel
           ctest --test-dir build-gateway --output-on-failure -V
 
-      - name: Install CUDA 13.0 Toolkit (compiler, CCCL, cuobjdump, runtime, cuBLAS)
+      - name: Install CUDA 13.0 Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: "13.0.2"
+          method: "network"
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "curand_dev", "thrust", "cuobjdump"]'
+
+      - name: Expose CUDA bin and bin\x64 on PATH
         shell: pwsh
         run: |
-          $installer = "$env:RUNNER_TEMP\cuda_network.exe"
-          Write-Host "Downloading CUDA $env:CUDA_VERSION network installer..."
-          Invoke-WebRequest -Uri $env:CUDA_INSTALLER_URL -OutFile $installer
-          $args = @(
-            "-s",
-            "nvcc_13.0",
-            "cccl_13.0",
-            "cuobjdump_13.0",
-            "cudart_13.0",
-            "cublas_13.0",
-            "cublas_dev_13.0",
-            "curand_dev_13.0",
-            "cuda_profiler_api_13.0",
-            "crt_13.0"
-          )
-          $proc = Start-Process -FilePath $installer -ArgumentList $args -Wait -PassThru
-          if ($proc.ExitCode -ne 0) {
-            throw "CUDA installer exited with code $($proc.ExitCode)"
-          }
-          Remove-Item -Force $installer
           "$env:CUDA_PATH\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           "$env:CUDA_PATH\bin\x64" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           & "$env:CUDA_PATH\bin\nvcc.exe" --version
@@ -135,6 +121,7 @@ jobs:
              qwen4-gateway.exe serve --model models\Qwen4-35B-A3B-Q4_K_M.basalt --preset auto --host 127.0.0.1 --port 18080
 
           4. Optional Tuning Environment Variables:
+             - BASALT_THINKING_MODE=off         (default: fast executor mode; set auto or on to enable <think>)
              - BASALT_DFLASH2_BASE_VOCAB=16384  (smaller draft vocab; exact full-vocab verification)
              - BASALT_ROUTE_TOPK=5              (24 GB+ all-resident GPUs only: top-5 of 8 experts)
           "@ | Set-Content -Path "$pkg\README-WINDOWS.txt" -Encoding UTF8

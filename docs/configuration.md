@@ -36,7 +36,8 @@
 | `BASALT_CONVERSATION_CACHE_MIB` | `2048` | Host RAM budget for parked conversations |
 | `BASALT_CONVERSATION_CACHE_DISK_MIB` | `16384` | Disk cache budget for persistent conversations |
 | `BASALT_EXPERT_PROFILE` | `/data/profiles/qwen4exp-40x256.prof` | Hot-expert placement profile (`off` disables) |
-| `BASALT_REASONING_EFFORT` | unset | Default reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`) |
+| `BASALT_THINKING_MODE` | `off` | Upstream `<think>` policy: `off` forces direct execution (ignores client `thinking`), `auto` honors client `thinking` (defaulting `adaptive` without effort to `low`), `on` forces `<think>` |
+| `BASALT_REASONING_EFFORT` | unset | Default reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`) when thinking is active |
 | `BASALT_API_KEY` | unset | Single static upstream API key accepted via `x-api-key` or `Authorization: Bearer` |
 | `BASALT_API_KEY_FILE` | unset | Path to `0600` file containing the upstream API key |
 | `BASALT_ROUTE_TOPK` | `8` | Optional MoE top-k expert cap (`2..8`, all-resident `ar_on()` VRAM path only; `8` = lossless, `5` = Turbo) |

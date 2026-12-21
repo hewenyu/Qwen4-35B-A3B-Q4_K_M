@@ -178,6 +178,11 @@ int cmd_serve(int argc, char** argv, bool ui_mode = false) {
         srv_cfg.host = env_or("BASALT_HOST", ui_mode ? "127.0.0.1" : "0.0.0.0");
         srv_cfg.port = std::stoi(env_or("BASALT_PORT", "18080"));
         srv_cfg.default_reasoning_effort = opts.default_reasoning_effort;
+        auto tm = qwen4::parse_thinking_mode(opts.thinking_mode);
+        if (!tm.has_value()) {
+            throw std::invalid_argument("Invalid BASALT_THINKING_MODE: " + opts.thinking_mode);
+        }
+        srv_cfg.thinking_mode = *tm;
         srv_cfg.model_alias = opts.model_alias;
         srv_cfg.api_key = env_or("BASALT_API_KEY", "");
         srv_cfg.enable_webui = ui_mode;
@@ -205,6 +210,12 @@ int cmd_serve(int argc, char** argv, bool ui_mode = false) {
             else if (a == "--max-context") opts.max_context = std::stoll(next());
             else if (a == "--api-key") srv_cfg.api_key = next();
             else if (a == "--api-key-file") api_key_file = next();
+            else if (a == "--thinking-mode") {
+                std::string raw_tm = next();
+                auto parsed_tm = qwen4::parse_thinking_mode(raw_tm);
+                if (!parsed_tm.has_value()) throw std::invalid_argument("Invalid --thinking-mode: " + raw_tm);
+                srv_cfg.thinking_mode = *parsed_tm;
+            }
             else if (a == "--allow-no-model") allow_no_model = true;
             else if (a == "--enable-webui") srv_cfg.enable_webui = true;
             else if (a == "--open-browser") open_browser = true;
