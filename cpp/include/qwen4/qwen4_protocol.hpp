@@ -72,7 +72,6 @@ private:
     Json coerce_param_value(const std::string& tool_name,
                             const std::string& param_name,
                             std::string_view raw_value) const;
-    size_t max_stop_len() const;
 
     bool in_thinking_ = false;
     bool in_tool_call_ = false;

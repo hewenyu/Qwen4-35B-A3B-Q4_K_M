@@ -405,14 +405,6 @@ Qwen4StreamParser::Qwen4StreamParser(bool starts_in_thinking,
       tools_(std::move(tools)),
       stop_sequences_(std::move(stop_sequences)) {}
 
-size_t Qwen4StreamParser::max_stop_len() const {
-    size_t m = 0;
-    for (const auto& s : stop_sequences_) {
-        if (s.size() > m) m = s.size();
-    }
-    return m;
-}
-
 bool Qwen4StreamParser::feed(std::string_view chunk, std::vector<StreamEvent>& out_events) {
     if (matched_stop_.has_value()) return false;
     buffer_.append(chunk);

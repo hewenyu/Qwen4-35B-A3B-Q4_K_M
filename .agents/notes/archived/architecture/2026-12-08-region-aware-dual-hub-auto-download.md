@@ -1,6 +1,7 @@
 # Agent Note: Region-aware ModelScope and Hugging Face dual-hub provisioning without extra SDK bloat
 
 Status: implemented
+Archived: 2026-12-21
 
 ## Problem
 

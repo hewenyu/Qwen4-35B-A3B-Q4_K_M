@@ -31,5 +31,5 @@ flowchart LR
 `Dockerfile` starts from pure `ubuntu:24.04`:
 
 1. `builder`: Installs `cuda-minimal-build-13-5`, `libcublas-dev-13-5`, and `libcurl4-openssl-dev`; compiles `Basalt-Ada` (`sm_89`, `qwen4exp`) and `qwen4-gateway`; strips all binaries.
-2. `rootfs`: Installs only `cuda-cudart-13-5`, `libcublas-13-5`, `cuda-compat-13-5`, `libcurl4t64`, `libgomp1`, FFmpeg 6 runtime libs, and `curl` — **no `python3` or `.venv`**. Copies `/opt/basalt/bin/*`, `profiles/qwen4exp-40x256.prof`, `config/`, and `/usr/local/bin/docker-entrypoint.sh`.
+2. `rootfs`: Installs only `cuda-cudart-13-5`, `libcublas-13-5`, `cuda-compat-13-5`, `libcurl4t64`, `libgomp1`, FFmpeg 6 runtime libs, and `curl` — **no `python3` or `.venv`**. Copies `/opt/basalt/bin/*`, `profiles/qwen4exp-40x256.prof`, and `/usr/local/bin/docker-entrypoint.sh`.
 3. `runtime` / `all-in-one` (`FROM scratch`): Single OCI layer verified by `scripts/verify-single-layer.sh`.

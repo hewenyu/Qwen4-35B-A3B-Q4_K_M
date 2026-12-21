@@ -110,7 +110,6 @@ COPY --from=builder /opt/basalt/LICENSE              /opt/basalt/LICENSE
 COPY --from=builder /opt/basalt/THIRD_PARTY_LICENSES /opt/basalt/THIRD_PARTY_LICENSES
 
 COPY profiles/ /opt/basalt/data/profiles/
-COPY config/   /opt/basalt/config/
 COPY scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh \

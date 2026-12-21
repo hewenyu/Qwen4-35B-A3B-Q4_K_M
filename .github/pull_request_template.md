@@ -8,7 +8,7 @@
 
 ## Verification
 
-- [ ] `uv run --with pytest pytest -v`
+- [ ] `make test` (`cmake` C++20 release build + `ctest --test-dir build --output-on-failure -V`)
 - [ ] `node scripts/governance/verify-doc-budgets.mjs`
 - [ ] `node scripts/governance/verify-agent-notes.mjs`
 - [ ] `node scripts/governance/verify-md-links.mjs`

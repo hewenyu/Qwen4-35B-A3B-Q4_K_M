@@ -4,19 +4,16 @@ Contributions to `Qwen4-35B-A3B-Q4_K_M` are welcome. Follow the repository conve
 
 ## Development workflow
 
-1. Search decision records under `.agents/notes/` before changing architecture, presets, or Dockerfile targets:
+1. Search decision records under `.agents/notes/` before changing architecture, presets, or `Dockerfile` targets:
    ```sh
    rg -l -i "<topic>" .agents/notes/{implemented,rejected,proposed} | xargs head -n 3
    ```
-2. Add or update unit tests in `tests/` for every change in `src/qwen4_basalt/`.
+2. Add or update C++20 unit/integration tests in `cpp/tests/` for every change in `cpp/`.
 3. Run the local verification suite:
    ```sh
-   uv run --with pytest pytest -v
-   node scripts/governance/verify-doc-budgets.mjs
-   node scripts/governance/verify-agent-notes.mjs
-   node scripts/governance/verify-md-links.mjs
+   make check
    ```
-4. If modifying `Dockerfile` or `scripts/`, build the `linux/amd64` image and verify the single-layer invariant:
+4. If modifying `Dockerfile` or `scripts/`, build the `linux/amd64` image and verify the single-layer zero-Python invariant:
    ```sh
    docker buildx build --platform linux/amd64 --target runtime --load -t qwen4-basalt:sm89 .
    bash scripts/verify-single-layer.sh qwen4-basalt:sm89
