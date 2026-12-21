@@ -163,6 +163,86 @@ void send_anthropic_error(SockFd fd, int status, std::string_view err_type, std:
     send_json(fd, status, err, allow_cors);
 }
 
+void send_openai_error(SockFd fd, int status, std::string_view err_type, std::string_view message) {
+    Json err = Json::object();
+    Json inner = Json::object();
+    inner["type"] = std::string(err_type);
+    inner["message"] = std::string(message);
+    inner["code"] = std::string(err_type);
+    err["error"] = std::move(inner);
+    send_json(fd, status, err, true);
+}
+
+bool is_custom_tool(const std::vector<ToolSchema>& tools, std::string_view name) {
+    for (const auto& t : tools) {
+        if (t.name == name) return t.is_custom;
+    }
+    return false;
+}
+
+std::string extract_custom_tool_input(const Json& tool_input) {
+    if (tool_input.is_string()) return tool_input.as_string();
+    if (tool_input.is_object()) {
+        if (const Json* inp = tool_input.find("input"); inp && inp->is_string()) {
+            return inp->as_string();
+        }
+        if (tool_input.as_object().size() == 1) {
+            const auto& v = tool_input.as_object().begin()->second;
+            if (v.is_string()) return v.as_string();
+        }
+    }
+    return tool_input.dump();
+}
+
+Json make_responses_usage(int64_t prompt_tokens, int64_t reused_tokens, int64_t output_tokens) {
+    int64_t cached = std::min(reused_tokens, prompt_tokens);
+    Json in_det = Json::object();
+    in_det["cached_tokens"] = cached;
+    Json out_det = Json::object();
+    out_det["reasoning_tokens"] = 0;
+    Json usage = Json::object();
+    usage["input_tokens"] = prompt_tokens;
+    usage["input_tokens_details"] = std::move(in_det);
+    usage["output_tokens"] = output_tokens;
+    usage["output_tokens_details"] = std::move(out_det);
+    usage["total_tokens"] = prompt_tokens + output_tokens;
+    return usage;
+}
+
+Json make_response_envelope(const std::string& resp_id,
+                            const std::string& model_name,
+                            int64_t created_at,
+                            std::string_view status,
+                            Json output,
+                            Json usage,
+                            std::optional<std::string> incomplete_reason = std::nullopt,
+                            std::optional<std::string> error_msg = std::nullopt) {
+    Json resp = Json::object();
+    resp["id"] = resp_id;
+    resp["object"] = "response";
+    resp["created_at"] = created_at;
+    resp["status"] = std::string(status);
+    if (error_msg.has_value()) {
+        Json e = Json::object();
+        e["code"] = "server_error";
+        e["message"] = *error_msg;
+        resp["error"] = std::move(e);
+    } else {
+        resp["error"] = nullptr;
+    }
+    if (incomplete_reason.has_value()) {
+        Json inc = Json::object();
+        inc["reason"] = *incomplete_reason;
+        resp["incomplete_details"] = std::move(inc);
+    } else {
+        resp["incomplete_details"] = nullptr;
+    }
+    resp["model"] = model_name;
+    resp["output"] = std::move(output);
+    resp["usage"] = std::move(usage);
+    return resp;
+}
+
 std::string origin_authority(std::string_view origin) {
     size_t pos = origin.find("://");
     if (pos == std::string_view::npos) return {};
@@ -517,6 +597,8 @@ void HttpServer::handle_client(SocketHandle fd) {
         handle_models(fd, req);
     } else if (req.path == "/v1/messages" && req.method == "POST") {
         handle_messages(fd, req);
+    } else if (req.path == "/v1/responses" && req.method == "POST") {
+        handle_responses(fd, req);
     } else if (req.path == "/v1/messages/count_tokens" && req.method == "POST") {
         handle_count_tokens(fd, req);
     } else {
@@ -804,12 +886,16 @@ void HttpServer::handle_models(SocketHandle fd, const HttpRequest& req) {
     }
     Json model = Json::object();
     model["id"] = config_.model_alias;
+    model["object"] = "model";
     model["type"] = "model";
     model["display_name"] = config_.model_alias;
+    model["owned_by"] = "local";
+    model["created"] = 1764547200;
     model["created_at"] = "2026-12-01T00:00:00Z";
     Json data = Json::array();
     data.push_back(std::move(model));
     Json resp = Json::object();
+    resp["object"] = "list";
     resp["data"] = std::move(data);
     resp["has_more"] = false;
     resp["first_id"] = config_.model_alias;
@@ -1188,6 +1274,461 @@ void HttpServer::handle_messages(SocketHandle fd, const HttpRequest& req) {
                                 : Json(nullptr);
     resp["usage"] = std::move(usage);
     resp["timings"] = std::move(timings);
+    send_json(fd, 200, resp);
+}
+
+void HttpServer::handle_responses(SocketHandle fd, const HttpRequest& req) {
+    if (!check_auth(req)) {
+        send_openai_error(fd, 401, "authentication_error", "Invalid or missing API key");
+        return;
+    }
+    Json body;
+    std::string perr;
+    if (!try_parse_json(req.body, body, &perr) || !body.is_object()) {
+        send_openai_error(fd, 400, "invalid_request_error", "Invalid JSON request body: " + perr);
+        return;
+    }
+    const bool stream = body.at("stream").as_bool(false);
+
+    RenderedPrompt rendered;
+    try {
+        rendered = render_responses_to_qwen4(body, config_.default_reasoning_effort, config_.thinking_mode);
+    } catch (const std::exception& exc) {
+        send_openai_error(fd, 400, "invalid_request_error", exc.what());
+        return;
+    }
+
+    const std::string resp_id = "resp_" + random_hex(12);
+    const std::string model_name = body.at("model").as_string_or(config_.model_alias);
+    const int64_t created_at = now_unix();
+
+    GenerationRequest gen_req;
+    gen_req.prompt = rendered.text;
+    gen_req.max_new_tokens = rendered.max_tokens;
+    gen_req.temperature = rendered.temperature;
+    gen_req.top_p = rendered.top_p;
+    gen_req.top_k = rendered.top_k;
+    gen_req.seed = rendered.seed;
+    gen_req.clip_max_new = true;
+
+    Qwen4StreamParser parser(rendered.thinking_enabled, rendered.tools, rendered.stop_sequences);
+
+    if (stream) {
+        if (!send_sse_headers(fd)) return;
+
+        bool started = false;
+        bool write_ok = true;
+        int64_t seq = 0;
+        int output_index = -1;
+        std::string open_kind;
+        std::string open_item_id;
+        std::string open_accum;
+        Json completed_output = Json::array();
+
+        auto emit_ev = [&](std::string_view type_name, Json payload) {
+            payload["type"] = std::string(type_name);
+            payload["sequence_number"] = seq++;
+            write_ok = write_ok && send_sse_event(fd, type_name, payload);
+        };
+
+        auto emit_start = [&](int64_t prompt_toks) {
+            if (started) return;
+            started = true;
+            Json init_resp = make_response_envelope(resp_id, model_name, created_at, "in_progress",
+                                                    Json::array(), make_responses_usage(prompt_toks, 0, 0));
+            Json ev1 = Json::object();
+            ev1["response"] = init_resp;
+            emit_ev("response.created", std::move(ev1));
+            Json ev2 = Json::object();
+            ev2["response"] = std::move(init_resp);
+            emit_ev("response.in_progress", std::move(ev2));
+        };
+
+        auto close_open_item = [&]() {
+            if (open_kind.empty()) return;
+            if (open_kind == "reasoning") {
+                Json td = Json::object();
+                td["item_id"] = open_item_id;
+                td["output_index"] = output_index;
+                td["summary_index"] = 0;
+                td["text"] = open_accum;
+                emit_ev("response.reasoning_summary_text.done", std::move(td));
+
+                Json part = Json::object();
+                part["type"] = "summary_text";
+                part["text"] = open_accum;
+                Json pd = Json::object();
+                pd["item_id"] = open_item_id;
+                pd["output_index"] = output_index;
+                pd["summary_index"] = 0;
+                pd["part"] = part;
+                emit_ev("response.reasoning_summary_part.done", std::move(pd));
+
+                Json summary = Json::array();
+                summary.push_back(std::move(part));
+                Json item = Json::object();
+                item["id"] = open_item_id;
+                item["type"] = "reasoning";
+                item["status"] = "completed";
+                item["summary"] = std::move(summary);
+                completed_output.push_back(item);
+
+                Json id_ev = Json::object();
+                id_ev["output_index"] = output_index;
+                id_ev["item"] = std::move(item);
+                emit_ev("response.output_item.done", std::move(id_ev));
+            } else if (open_kind == "message") {
+                Json td = Json::object();
+                td["item_id"] = open_item_id;
+                td["output_index"] = output_index;
+                td["content_index"] = 0;
+                td["text"] = open_accum;
+                emit_ev("response.output_text.done", std::move(td));
+
+                Json part = Json::object();
+                part["type"] = "output_text";
+                part["text"] = open_accum;
+                part["annotations"] = Json::array();
+                Json pd = Json::object();
+                pd["item_id"] = open_item_id;
+                pd["output_index"] = output_index;
+                pd["content_index"] = 0;
+                pd["part"] = part;
+                emit_ev("response.content_part.done", std::move(pd));
+
+                Json content = Json::array();
+                content.push_back(std::move(part));
+                Json item = Json::object();
+                item["id"] = open_item_id;
+                item["type"] = "message";
+                item["status"] = "completed";
+                item["role"] = "assistant";
+                item["content"] = std::move(content);
+                completed_output.push_back(item);
+
+                Json id_ev = Json::object();
+                id_ev["output_index"] = output_index;
+                id_ev["item"] = std::move(item);
+                emit_ev("response.output_item.done", std::move(id_ev));
+            }
+            open_kind.clear();
+            open_item_id.clear();
+            open_accum.clear();
+        };
+
+        auto emit_events = [&](const std::vector<StreamEvent>& events) {
+            for (const auto& ev : events) {
+                if (!write_ok) break;
+                if (!started) emit_start(0);
+                if (ev.kind == StreamEvent::Kind::ThinkingDelta) {
+                    if (ev.text.empty()) continue;
+                    if (open_kind != "reasoning") {
+                        close_open_item();
+                        ++output_index;
+                        open_kind = "reasoning";
+                        open_item_id = "rs_" + random_hex(12);
+                        open_accum.clear();
+
+                        Json item = Json::object();
+                        item["id"] = open_item_id;
+                        item["type"] = "reasoning";
+                        item["status"] = "in_progress";
+                        item["summary"] = Json::array();
+                        Json add = Json::object();
+                        add["output_index"] = output_index;
+                        add["item"] = std::move(item);
+                        emit_ev("response.output_item.added", std::move(add));
+
+                        Json part = Json::object();
+                        part["type"] = "summary_text";
+                        part["text"] = "";
+                        Json padd = Json::object();
+                        padd["item_id"] = open_item_id;
+                        padd["output_index"] = output_index;
+                        padd["summary_index"] = 0;
+                        padd["part"] = std::move(part);
+                        emit_ev("response.reasoning_summary_part.added", std::move(padd));
+                    }
+                    open_accum.append(ev.text);
+                    Json dl = Json::object();
+                    dl["item_id"] = open_item_id;
+                    dl["output_index"] = output_index;
+                    dl["summary_index"] = 0;
+                    dl["delta"] = ev.text;
+                    emit_ev("response.reasoning_summary_text.delta", std::move(dl));
+                } else if (ev.kind == StreamEvent::Kind::TextDelta) {
+                    if (ev.text.empty()) continue;
+                    if (open_kind != "message") {
+                        close_open_item();
+                        ++output_index;
+                        open_kind = "message";
+                        open_item_id = "msg_" + random_hex(12);
+                        open_accum.clear();
+
+                        Json item = Json::object();
+                        item["id"] = open_item_id;
+                        item["type"] = "message";
+                        item["status"] = "in_progress";
+                        item["role"] = "assistant";
+                        item["content"] = Json::array();
+                        Json add = Json::object();
+                        add["output_index"] = output_index;
+                        add["item"] = std::move(item);
+                        emit_ev("response.output_item.added", std::move(add));
+
+                        Json part = Json::object();
+                        part["type"] = "output_text";
+                        part["text"] = "";
+                        part["annotations"] = Json::array();
+                        Json padd = Json::object();
+                        padd["item_id"] = open_item_id;
+                        padd["output_index"] = output_index;
+                        padd["content_index"] = 0;
+                        padd["part"] = std::move(part);
+                        emit_ev("response.content_part.added", std::move(padd));
+                    }
+                    open_accum.append(ev.text);
+                    Json dl = Json::object();
+                    dl["item_id"] = open_item_id;
+                    dl["output_index"] = output_index;
+                    dl["content_index"] = 0;
+                    dl["delta"] = ev.text;
+                    emit_ev("response.output_text.delta", std::move(dl));
+                } else if (ev.kind == StreamEvent::Kind::ToolCall) {
+                    close_open_item();
+                    ++output_index;
+                    const std::string call_id = "call_" + random_hex(12);
+                    if (is_custom_tool(rendered.tools, ev.tool_name)) {
+                        const std::string item_id = "ctc_" + random_hex(12);
+                        const std::string raw_inp = extract_custom_tool_input(ev.tool_input);
+
+                        Json item = Json::object();
+                        item["id"] = item_id;
+                        item["type"] = "custom_tool_call";
+                        item["status"] = "in_progress";
+                        item["call_id"] = call_id;
+                        item["name"] = ev.tool_name;
+                        item["input"] = "";
+                        Json add = Json::object();
+                        add["output_index"] = output_index;
+                        add["item"] = std::move(item);
+                        emit_ev("response.output_item.added", std::move(add));
+
+                        Json dl = Json::object();
+                        dl["item_id"] = item_id;
+                        dl["output_index"] = output_index;
+                        dl["delta"] = raw_inp;
+                        emit_ev("response.custom_tool_call_input.delta", std::move(dl));
+
+                        Json dn = Json::object();
+                        dn["item_id"] = item_id;
+                        dn["output_index"] = output_index;
+                        dn["input"] = raw_inp;
+                        emit_ev("response.custom_tool_call_input.done", std::move(dn));
+
+                        Json done_item = Json::object();
+                        done_item["id"] = item_id;
+                        done_item["type"] = "custom_tool_call";
+                        done_item["status"] = "completed";
+                        done_item["call_id"] = call_id;
+                        done_item["name"] = ev.tool_name;
+                        done_item["input"] = raw_inp;
+                        completed_output.push_back(done_item);
+
+                        Json id_ev = Json::object();
+                        id_ev["output_index"] = output_index;
+                        id_ev["item"] = std::move(done_item);
+                        emit_ev("response.output_item.done", std::move(id_ev));
+                    } else {
+                        const std::string item_id = "fc_" + random_hex(12);
+                        const std::string args_json = ev.tool_input.dump();
+
+                        Json item = Json::object();
+                        item["id"] = item_id;
+                        item["type"] = "function_call";
+                        item["status"] = "in_progress";
+                        item["call_id"] = call_id;
+                        item["name"] = ev.tool_name;
+                        item["arguments"] = "";
+                        Json add = Json::object();
+                        add["output_index"] = output_index;
+                        add["item"] = std::move(item);
+                        emit_ev("response.output_item.added", std::move(add));
+
+                        Json dl = Json::object();
+                        dl["item_id"] = item_id;
+                        dl["output_index"] = output_index;
+                        dl["delta"] = args_json;
+                        emit_ev("response.function_call_arguments.delta", std::move(dl));
+
+                        Json dn = Json::object();
+                        dn["item_id"] = item_id;
+                        dn["output_index"] = output_index;
+                        dn["name"] = ev.tool_name;
+                        dn["arguments"] = args_json;
+                        emit_ev("response.function_call_arguments.done", std::move(dn));
+
+                        Json done_item = Json::object();
+                        done_item["id"] = item_id;
+                        done_item["type"] = "function_call";
+                        done_item["status"] = "completed";
+                        done_item["call_id"] = call_id;
+                        done_item["name"] = ev.tool_name;
+                        done_item["arguments"] = args_json;
+                        completed_output.push_back(done_item);
+
+                        Json id_ev = Json::object();
+                        id_ev["output_index"] = output_index;
+                        id_ev["item"] = std::move(done_item);
+                        emit_ev("response.output_item.done", std::move(id_ev));
+                    }
+                }
+            }
+        };
+
+        if (!rendered.forced_prefix.empty()) {
+            std::vector<StreamEvent> init_events;
+            parser.feed(rendered.forced_prefix, init_events);
+            emit_events(init_events);
+        }
+
+        GenerationResult gres = engine_->generate(
+            gen_req,
+            [&](std::string_view piece) -> bool {
+                std::vector<StreamEvent> evs;
+                bool keep_going = parser.feed(piece, evs);
+                emit_events(evs);
+                return keep_going && write_ok;
+            },
+            [&](int64_t pt) { emit_start(pt); },
+            [&]() { write_ok = write_ok && send_chunk(fd, ": keepalive\n\n"); });
+
+        if (write_ok) {
+            if (!started) emit_start(gres.prompt_tokens);
+            std::vector<StreamEvent> tail_evs;
+            parser.finish(tail_evs);
+            emit_events(tail_evs);
+            close_open_item();
+
+            Json usage = make_responses_usage(gres.prompt_tokens, gres.reused_tokens, gres.output_tokens);
+            if (!gres.ok) {
+                Json failed = make_response_envelope(resp_id, model_name, created_at, "failed",
+                                                     std::move(completed_output), std::move(usage),
+                                                     std::nullopt, gres.error);
+                Json fev = Json::object();
+                fev["response"] = std::move(failed);
+                emit_ev("response.failed", std::move(fev));
+            } else if (gres.finish_reason == "length" && !parser.saw_tool_call()) {
+                Json inc = make_response_envelope(resp_id, model_name, created_at, "incomplete",
+                                                  std::move(completed_output), std::move(usage),
+                                                  std::string("max_output_tokens"));
+                Json iev = Json::object();
+                iev["response"] = std::move(inc);
+                emit_ev("response.incomplete", std::move(iev));
+            } else {
+                Json done = make_response_envelope(resp_id, model_name, created_at, "completed",
+                                                   std::move(completed_output), std::move(usage));
+                Json cev = Json::object();
+                cev["response"] = std::move(done);
+                emit_ev("response.completed", std::move(cev));
+            }
+            send_all(fd, "0\r\n\r\n", 5);
+        }
+        return;
+    }
+
+    std::vector<StreamEvent> all_events;
+    if (!rendered.forced_prefix.empty()) {
+        parser.feed(rendered.forced_prefix, all_events);
+    }
+    GenerationResult gres = engine_->generate(
+        gen_req,
+        [&](std::string_view piece) -> bool { return parser.feed(piece, all_events); });
+    parser.finish(all_events);
+
+    if (!gres.ok) {
+        send_openai_error(fd, 500, "server_error", gres.error);
+        return;
+    }
+
+    Json output = Json::array();
+    std::string acc_thinking;
+    std::string acc_text;
+    auto flush_thinking = [&]() {
+        if (acc_thinking.empty()) return;
+        Json part = Json::object();
+        part["type"] = "summary_text";
+        part["text"] = std::move(acc_thinking);
+        Json summary = Json::array();
+        summary.push_back(std::move(part));
+        Json item = Json::object();
+        item["id"] = "rs_" + random_hex(12);
+        item["type"] = "reasoning";
+        item["status"] = "completed";
+        item["summary"] = std::move(summary);
+        output.push_back(std::move(item));
+        acc_thinking.clear();
+    };
+    auto flush_text = [&]() {
+        if (acc_text.empty()) return;
+        Json part = Json::object();
+        part["type"] = "output_text";
+        part["text"] = std::move(acc_text);
+        part["annotations"] = Json::array();
+        Json content = Json::array();
+        content.push_back(std::move(part));
+        Json item = Json::object();
+        item["id"] = "msg_" + random_hex(12);
+        item["type"] = "message";
+        item["status"] = "completed";
+        item["role"] = "assistant";
+        item["content"] = std::move(content);
+        output.push_back(std::move(item));
+        acc_text.clear();
+    };
+
+    for (const auto& ev : all_events) {
+        if (ev.kind == StreamEvent::Kind::ThinkingDelta) {
+            flush_text();
+            acc_thinking.append(ev.text);
+        } else if (ev.kind == StreamEvent::Kind::TextDelta) {
+            flush_thinking();
+            acc_text.append(ev.text);
+        } else if (ev.kind == StreamEvent::Kind::ToolCall) {
+            flush_thinking();
+            flush_text();
+            const std::string call_id = "call_" + random_hex(12);
+            if (is_custom_tool(rendered.tools, ev.tool_name)) {
+                Json item = Json::object();
+                item["id"] = "ctc_" + random_hex(12);
+                item["type"] = "custom_tool_call";
+                item["status"] = "completed";
+                item["call_id"] = call_id;
+                item["name"] = ev.tool_name;
+                item["input"] = extract_custom_tool_input(ev.tool_input);
+                output.push_back(std::move(item));
+            } else {
+                Json item = Json::object();
+                item["id"] = "fc_" + random_hex(12);
+                item["type"] = "function_call";
+                item["status"] = "completed";
+                item["call_id"] = call_id;
+                item["name"] = ev.tool_name;
+                item["arguments"] = ev.tool_input.dump();
+                output.push_back(std::move(item));
+            }
+        }
+    }
+    flush_thinking();
+    flush_text();
+
+    Json usage = make_responses_usage(gres.prompt_tokens, gres.reused_tokens, gres.output_tokens);
+    const bool incomplete = (gres.finish_reason == "length" && !parser.saw_tool_call());
+    Json resp = make_response_envelope(
+        resp_id, model_name, created_at,
+        incomplete ? "incomplete" : "completed",
+        std::move(output), std::move(usage),
+        incomplete ? std::optional<std::string>("max_output_tokens") : std::nullopt);
     send_json(fd, 200, resp);
 }
 

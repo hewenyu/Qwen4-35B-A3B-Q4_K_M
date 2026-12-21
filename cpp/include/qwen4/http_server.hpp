@@ -75,6 +75,7 @@ private:
     void handle_status(SocketHandle fd, const HttpRequest& req);
     void handle_models(SocketHandle fd, const HttpRequest& req);
     void handle_messages(SocketHandle fd, const HttpRequest& req);
+    void handle_responses(SocketHandle fd, const HttpRequest& req);
     void handle_count_tokens(SocketHandle fd, const HttpRequest& req);
 
     bool check_auth(const HttpRequest& req) const;

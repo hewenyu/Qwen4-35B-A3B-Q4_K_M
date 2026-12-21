@@ -20,6 +20,7 @@ struct ToolSchema {
     std::string description;
     Json input_schema;
     std::vector<ToolParamSchema> params;
+    bool is_custom = false;
 };
 
 struct RenderedPrompt {
@@ -46,6 +47,10 @@ std::optional<ThinkingMode> parse_thinking_mode(std::string_view raw);
 std::string_view to_string(ThinkingMode mode);
 
 RenderedPrompt render_anthropic_to_qwen4(const Json& req,
+                                         std::string_view default_effort = "",
+                                         ThinkingMode thinking_mode = ThinkingMode::Auto);
+
+RenderedPrompt render_responses_to_qwen4(const Json& req,
                                          std::string_view default_effort = "",
                                          ThinkingMode thinking_mode = ThinkingMode::Auto);
 

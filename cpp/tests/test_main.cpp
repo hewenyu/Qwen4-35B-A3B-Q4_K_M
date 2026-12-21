@@ -380,6 +380,55 @@ void test_qwen4_protocol_and_stream_parser() {
     CHECK(calls[0].tool_name == "get_weather", "tool name matches");
     CHECK(calls[0].tool_input.at("city").as_string() == "Tokyo", "string param matches");
     CHECK(calls[0].tool_input.at("days").as_int() == 3, "integer param coerced to JSON int");
+
+    auto resp_req = qwen4::parse_json(R"({
+        "model": "Qwen4-35B-A3B",
+        "instructions": "Be concise.",
+        "max_output_tokens": 512,
+        "reasoning": {"effort": "high"},
+        "tools": [
+            {
+                "type": "function",
+                "name": "exec_command",
+                "description": "Run shell",
+                "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]}
+            },
+            {
+                "type": "custom",
+                "name": "apply_patch",
+                "description": "Apply unified patch",
+                "format": {"type": "grammar", "syntax": "lark", "definition": "patch grammar"}
+            }
+        ],
+        "input": [
+            {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Follow style."}]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Fix bug."}]},
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Inspect file."}]},
+            {"type": "function_call", "call_id": "call_1", "name": "exec_command", "arguments": "{\"cmd\":\"ls\"}"},
+            {"type": "custom_tool_call", "call_id": "call_2", "name": "apply_patch", "input": "*** Begin Patch\n*** End Patch"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "main.cpp"},
+            {"type": "custom_tool_call_output", "call_id": "call_2", "output": "Patched"}
+        ]
+    })");
+    auto resp_off = qwen4::render_responses_to_qwen4(resp_req, "", qwen4::ThinkingMode::Off);
+    CHECK(!resp_off.thinking_enabled, "Responses ThinkingMode::Off overrides reasoning.effort=high");
+    CHECK(resp_off.tools.size() == 2 && !resp_off.tools[0].is_custom && resp_off.tools[1].is_custom,
+          "Responses parses both function and custom tools");
+    CHECK(resp_off.text.find("Be concise.\n\nFollow style.") != std::string::npos,
+          "Responses merges instructions and developer message");
+    CHECK(resp_off.text.find("<function=exec_command>\n<parameter=cmd>\nls\n</parameter>") != std::string::npos,
+          "Responses renders function_call history");
+    CHECK(resp_off.text.find("<function=apply_patch>\n<parameter=input>\n*** Begin Patch") != std::string::npos,
+          "Responses renders custom_tool_call history");
+    CHECK(resp_off.text.find("<tool_response>\nmain.cpp\n</tool_response>\n<tool_response>\nPatched\n</tool_response>") !=
+              std::string::npos,
+          "Responses groups consecutive tool outputs into one user turn");
+
+    auto resp_auto = qwen4::render_responses_to_qwen4(resp_req, "", qwen4::ThinkingMode::Auto);
+    CHECK(resp_auto.thinking_enabled, "Responses ThinkingMode::Auto honors reasoning.effort=high");
+    CHECK(resp_auto.text.find("Reasoning effort is set to xhigh.") != std::string::npos,
+          "Responses high effort maps to xhigh");
+
     std::cout << "[PASS] test_qwen4_protocol_and_stream_parser\n";
 }
 
@@ -423,6 +472,17 @@ void test_end_to_end_upstream_anthropic_node() {
         auto ntj = qwen4::parse_json(r_no_think.body);
         CHECK(ntj.at("content").size() == 1 && ntj.at("content").as_array()[0].at("type").as_string() == "text",
               "thinking_mode=off emits direct text without thinking block");
+
+        auto r_resp_off = http_call(
+            off_port, "POST", "/v1/responses",
+            R"({"model":"Qwen4-35B-A3B","max_output_tokens":128,"reasoning":{"effort":"high"},"input":"Hello"})",
+            "sk-upstream-secret");
+        CHECK(r_resp_off.status == 200, "/v1/responses thinking_mode=off returns 200");
+        auto rj = qwen4::parse_json(r_resp_off.body);
+        CHECK(rj.at("object").as_string() == "response", "/v1/responses object == response");
+        CHECK(rj.at("status").as_string() == "completed", "/v1/responses status == completed");
+        CHECK(rj.at("output").size() == 1 && rj.at("output").as_array()[0].at("type").as_string() == "message",
+              "/v1/responses thinking_mode=off emits message without reasoning");
         off_srv.stop();
     }
 
@@ -472,6 +532,47 @@ void test_end_to_end_upstream_anthropic_node() {
                            "sk-upstream-secret");
     CHECK(r_cnt.status == 200, "count_tokens 200");
     CHECK(qwen4::parse_json(r_cnt.body).at("input_tokens").as_int() > 0, "input_tokens > 0");
+
+    auto r_models = http_call(port, "GET", "/v1/models", "", "sk-upstream-secret");
+    CHECK(r_models.status == 200, "/v1/models 200");
+    auto mj = qwen4::parse_json(r_models.body);
+    CHECK(mj.at("object").as_string() == "list", "/v1/models OpenAI list object");
+
+    auto r_resp_401 = http_call(port, "POST", "/v1/responses",
+                                R"({"model":"Qwen4-35B-A3B","input":"hi"})");
+    CHECK(r_resp_401.status == 401, "/v1/responses missing API key returns 401");
+
+    auto r_resp_tool = http_call(
+        port, "POST", "/v1/responses",
+        R"({"model":"Qwen4-35B-A3B","max_output_tokens":128,"reasoning":{"effort":"low"},)"
+        R"("tools":[{"type":"function","name":"get_weather","description":"w","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}}}}],)"
+        R"("input":"TRIGGER_TOOL"})",
+        "sk-upstream-secret");
+    CHECK(r_resp_tool.status == 200, "/v1/responses tool call 200");
+    auto rtj = qwen4::parse_json(r_resp_tool.body);
+    CHECK(rtj.at("status").as_string() == "completed", "/v1/responses tool status completed");
+    CHECK(rtj.at("output").size() == 2, "/v1/responses reasoning + function_call items");
+    CHECK(rtj.at("output").as_array()[1].at("type").as_string() == "function_call",
+          "/v1/responses emits function_call item");
+    auto fc_args = qwen4::parse_json(rtj.at("output").as_array()[1].at("arguments").as_string());
+    CHECK(fc_args.at("city").as_string() == "Tokyo" && fc_args.at("days").as_int() == 3,
+          "/v1/responses function_call arguments JSON valid");
+
+    auto r_resp_sse = http_call(
+        port, "POST", "/v1/responses",
+        R"({"model":"Qwen4-35B-A3B","max_output_tokens":128,"stream":true,"reasoning":{"effort":"low"},"input":"TRIGGER_THINK"})",
+        "sk-upstream-secret");
+    CHECK(r_resp_sse.status == 200, "/v1/responses SSE 200");
+    CHECK(r_resp_sse.body.find("event: response.created") != std::string::npos, "SSE response.created");
+    CHECK(r_resp_sse.body.find("event: response.in_progress") != std::string::npos, "SSE response.in_progress");
+    CHECK(r_resp_sse.body.find("event: response.reasoning_summary_text.delta") != std::string::npos,
+          "SSE reasoning_summary_text.delta");
+    CHECK(r_resp_sse.body.find("event: response.output_text.delta") != std::string::npos,
+          "SSE output_text.delta");
+    CHECK(r_resp_sse.body.find("event: response.output_item.done") != std::string::npos,
+          "SSE output_item.done");
+    CHECK(r_resp_sse.body.find("event: response.completed") != std::string::npos,
+          "SSE response.completed");
 
     srv.stop();
 

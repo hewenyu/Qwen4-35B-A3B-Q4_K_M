@@ -80,6 +80,90 @@ std::vector<ToolSchema> parse_anthropic_tools(const Json& req) {
     return tools;
 }
 
+std::string extract_responses_text(const Json& content) {
+    if (content.is_string()) return content.as_string();
+    if (!content.is_array()) return {};
+    std::string out;
+    for (const auto& item : content.as_array()) {
+        if (!item.is_object()) continue;
+        const std::string& type = item.at("type").as_string();
+        if (type == "input_text" || type == "output_text" || type == "text" ||
+            type == "summary_text" || type == "reasoning_text" || type.empty()) {
+            out.append(item.at("text").as_string());
+        }
+    }
+    return out;
+}
+
+void collect_schema_params(const Json& schema, std::vector<ToolParamSchema>& params) {
+    if (const Json* props = schema.find("properties"); props && props->is_object()) {
+        for (const auto& [pname, pdef] : props->as_object()) {
+            ToolParamSchema ps;
+            ps.name = pname;
+            if (pdef.is_object()) {
+                ps.type = pdef.at("type").as_string();
+            }
+            params.push_back(std::move(ps));
+        }
+    }
+}
+
+std::vector<ToolSchema> parse_responses_tools(const Json& req) {
+    std::vector<ToolSchema> tools;
+    const Json* arr = req.find("tools");
+    if (!arr || !arr->is_array()) return tools;
+    for (const auto& t : arr->as_array()) {
+        if (!t.is_object()) continue;
+        std::string kind = to_lower(t.at("type").as_string());
+        if (kind == "custom") {
+            std::string name = t.at("name").as_string();
+            if (name.empty()) continue;
+            ToolSchema ts;
+            ts.name = std::move(name);
+            ts.is_custom = true;
+            ts.description = t.at("description").as_string();
+            if (const Json* fmt = t.find("format"); fmt && fmt->is_object()) {
+                std::string def = fmt->at("definition").as_string();
+                if (!def.empty()) {
+                    if (!ts.description.empty()) ts.description.append("\n");
+                    ts.description.append(def);
+                }
+            }
+            Json inp_prop = Json::object();
+            inp_prop["type"] = "string";
+            inp_prop["description"] = "Raw tool input string.";
+            Json props = Json::object();
+            props["input"] = std::move(inp_prop);
+            Json req_arr = Json::array();
+            req_arr.push_back("input");
+            ts.input_schema = Json::object();
+            ts.input_schema["type"] = "object";
+            ts.input_schema["properties"] = std::move(props);
+            ts.input_schema["required"] = std::move(req_arr);
+            ts.params.push_back(ToolParamSchema{"input", "string"});
+            tools.push_back(std::move(ts));
+            continue;
+        }
+        if (kind != "function" && !kind.empty()) continue;
+        const Json* fn = (t.contains("function") && t.at("function").is_object()) ? &t.at("function") : &t;
+        std::string name = fn->at("name").as_string();
+        if (name.empty()) continue;
+        ToolSchema ts;
+        ts.name = std::move(name);
+        ts.description = fn->at("description").as_string();
+        if (const Json* schema = fn->find("parameters"); schema && schema->is_object()) {
+            ts.input_schema = *schema;
+            collect_schema_params(*schema, ts.params);
+        } else {
+            ts.input_schema = Json::object();
+            ts.input_schema["type"] = "object";
+            ts.input_schema["properties"] = Json::object();
+        }
+        tools.push_back(std::move(ts));
+    }
+    return tools;
+}
+
 Json to_qwen_tool_json(const ToolSchema& t) {
     Json fn = Json::object();
     fn["name"] = t.name;
@@ -89,6 +173,113 @@ Json to_qwen_tool_json(const ToolSchema& t) {
     wrap["type"] = "function";
     wrap["function"] = std::move(fn);
     return wrap;
+}
+
+std::string build_reasoning_instruction(bool enable_thinking, std::string_view effort) {
+    if (!enable_thinking) return {};
+    if (effort == "xhigh") {
+        return "Reasoning effort is set to xhigh. Please think carefully through the task, "
+               "validate key assumptions, consider plausible alternatives, and prioritize "
+               "correctness, consistency, and clarity in the final answer.";
+    }
+    if (effort == "low") {
+        return "Reasoning effort is set to low. Keep your thinking brief and focused, "
+               "moving directly to the conclusion without unnecessary elaboration.";
+    }
+    return {};
+}
+
+void append_system_and_tools(std::string& prompt,
+                             const std::vector<ToolSchema>& tools,
+                             const std::string& merged_system,
+                             const std::string& reasoning_instr) {
+    if (!tools.empty()) {
+        prompt.append("<|im_start|>system\n");
+        if (!reasoning_instr.empty()) {
+            prompt.append(reasoning_instr);
+            prompt.append("\n\n");
+        }
+        prompt.append("# Tools\n\nYou have access to the following functions:\n\n<tools>");
+        for (const auto& t : tools) {
+            prompt.push_back('\n');
+            prompt.append(to_qwen_tool_json(t).dump());
+        }
+        prompt.append(
+            "\n</tools>\n\n"
+            "If you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+            "<tool_call>\n"
+            "<function=example_function_name>\n"
+            "<parameter=example_parameter_1>\n"
+            "value_1\n"
+            "</parameter>\n"
+            "<parameter=example_parameter_2>\n"
+            "This is the value for the second parameter\n"
+            "that can span\n"
+            "multiple lines\n"
+            "</parameter>\n"
+            "</function>\n"
+            "</tool_call>\n\n"
+            "<IMPORTANT>\n"
+            "Reminder:\n"
+            "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
+            "- Required parameters MUST be specified\n"
+            "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+            "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
+            "</IMPORTANT>");
+        if (!merged_system.empty()) {
+            prompt.append("\n\n");
+            prompt.append(merged_system);
+        }
+        prompt.append("<|im_end|>\n");
+    } else if (!merged_system.empty() || !reasoning_instr.empty()) {
+        prompt.append("<|im_start|>system\n");
+        if (!reasoning_instr.empty()) {
+            prompt.append(reasoning_instr);
+            if (!merged_system.empty()) prompt.append("\n\n");
+        }
+        prompt.append(merged_system);
+        prompt.append("<|im_end|>\n");
+    }
+}
+
+void append_tool_call_xml(std::string& prompt, const std::string& name, const Json& args) {
+    prompt.append("<tool_call>\n<function=");
+    prompt.append(name);
+    prompt.append(">\n");
+    if (args.is_object()) {
+        for (const auto& [k, v] : args.as_object()) {
+            prompt.append("<parameter=");
+            prompt.append(k);
+            prompt.append(">\n");
+            if (v.is_string()) prompt.append(v.as_string());
+            else prompt.append(v.dump());
+            prompt.append("\n</parameter>\n");
+        }
+    }
+    prompt.append("</function>\n</tool_call>");
+}
+
+void append_generation_prefix(std::string& prompt,
+                              bool enable_thinking,
+                              bool force_any_tool,
+                              const std::string& forced_tool_name,
+                              RenderedPrompt& out) {
+    prompt.append("<|im_start|>assistant\n");
+    if (enable_thinking) {
+        prompt.append("<think>\n");
+    } else {
+        prompt.append("<think>\n\n</think>\n\n");
+    }
+    if (force_any_tool) {
+        if (enable_thinking) {
+            prompt.append("\n</think>\n\n");
+            out.thinking_enabled = false;
+        }
+        out.forced_prefix = forced_tool_name.empty()
+                                ? "<tool_call>\n<function="
+                                : "<tool_call>\n<function=" + forced_tool_name + ">\n";
+        prompt.append(out.forced_prefix);
+    }
 }
 
 size_t partial_suffix_len(std::string_view buf, std::string_view marker) {
@@ -422,6 +613,293 @@ RenderedPrompt render_anthropic_to_qwen4(const Json& req,
         prompt.append(out.forced_prefix);
     }
 
+    out.text = std::move(prompt);
+    out.session_affinity_key = sha256_hex(affinity_seed).substr(0, 16);
+    return out;
+}
+
+RenderedPrompt render_responses_to_qwen4(const Json& req,
+                                         std::string_view default_effort,
+                                         ThinkingMode thinking_mode) {
+    if (!req.is_object()) {
+        throw std::invalid_argument("Request body must be a JSON object");
+    }
+    const Json* input = req.find("input");
+    if (!input || input->is_null()) {
+        throw std::invalid_argument("input is required");
+    }
+
+    RenderedPrompt out;
+    int64_t max_toks = req.contains("max_output_tokens") && req.at("max_output_tokens").is_number()
+                           ? req.at("max_output_tokens").as_int(4096)
+                           : req.at("max_tokens").as_int(4096);
+    if (max_toks < 1) {
+        throw std::invalid_argument("max_output_tokens must be >= 1");
+    }
+    out.max_tokens = max_toks;
+    if (const Json* t = req.find("temperature"); t && t->is_number()) {
+        out.temperature = t->as_double(0.7);
+    }
+    if (const Json* tp = req.find("top_p"); tp && tp->is_number()) {
+        out.top_p = tp->as_double(0.95);
+    }
+    if (const Json* tk = req.find("top_k"); tk && tk->is_number()) {
+        out.top_k = static_cast<int>(tk->as_int(0));
+    }
+    if (const Json* sd = req.find("seed"); sd && sd->is_number()) {
+        out.seed = static_cast<uint64_t>(sd->as_int(0));
+    }
+    if (const Json* stop = req.find("stop")) {
+        if (stop->is_string() && !stop->as_string().empty()) {
+            out.stop_sequences.push_back(stop->as_string());
+        } else if (stop->is_array()) {
+            for (const auto& s : stop->as_array()) {
+                if (s.is_string() && !s.as_string().empty()) {
+                    out.stop_sequences.push_back(s.as_string());
+                }
+            }
+        }
+    }
+
+    bool enable_thinking = (thinking_mode == ThinkingMode::On);
+    std::string effort = to_lower(default_effort);
+    if (thinking_mode == ThinkingMode::Off) {
+        enable_thinking = false;
+        effort.clear();
+    } else {
+        if (const Json* reasoning = req.find("reasoning"); reasoning && reasoning->is_object()) {
+            std::string e = to_lower(reasoning->at("effort").as_string());
+            if (e == "none" || e == "off") {
+                enable_thinking = false;
+                effort.clear();
+            } else if (!e.empty()) {
+                enable_thinking = true;
+                effort = (e == "minimal") ? "low" : e;
+            } else {
+                enable_thinking = true;
+                if (effort.empty()) effort = "low";
+            }
+        } else if (!effort.empty() && effort != "none" && effort != "off") {
+            enable_thinking = true;
+        }
+        if (effort == "high" || effort == "max") {
+            effort = "xhigh";
+        } else if (enable_thinking && effort.empty()) {
+            effort = "low";
+        }
+    }
+    out.thinking_enabled = enable_thinking;
+
+    std::vector<ToolSchema> tools = parse_responses_tools(req);
+    std::string forced_tool_name;
+    bool force_any_tool = false;
+    if (const Json* tc = req.find("tool_choice")) {
+        if (tc->is_string()) {
+            std::string kind = to_lower(tc->as_string());
+            if (kind == "none") {
+                tools.clear();
+            } else if (kind == "required") {
+                if (tools.empty()) throw std::invalid_argument("tool_choice=required needs non-empty tools");
+                force_any_tool = true;
+                if (tools.size() == 1) forced_tool_name = tools[0].name;
+            }
+        } else if (tc->is_object()) {
+            std::string kind = to_lower(tc->at("type").as_string());
+            if (kind == "none") {
+                tools.clear();
+            } else if (kind == "required") {
+                if (tools.empty()) throw std::invalid_argument("tool_choice=required needs non-empty tools");
+                force_any_tool = true;
+                if (tools.size() == 1) forced_tool_name = tools[0].name;
+            } else if (kind == "function" || kind == "custom") {
+                forced_tool_name = tc->at("name").as_string();
+                if (forced_tool_name.empty()) {
+                    throw std::invalid_argument("tool_choice requires tool name");
+                }
+                bool found = false;
+                for (const auto& t : tools) {
+                    if (t.name == forced_tool_name) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    throw std::invalid_argument("tool_choice references unknown tool: " + forced_tool_name);
+                }
+                force_any_tool = true;
+            }
+        }
+    }
+    out.tools = tools;
+
+    std::string merged_system;
+    if (const Json* instr = req.find("instructions"); instr && instr->is_string()) {
+        merged_system = trim(instr->as_string());
+    }
+
+    auto append_sys = [&](std::string_view extra) {
+        std::string t = trim(extra);
+        if (t.empty()) return;
+        if (!merged_system.empty()) merged_system.append("\n\n");
+        merged_system.append(t);
+    };
+
+    if (input->is_array()) {
+        for (const auto& item : input->as_array()) {
+            if (!item.is_object()) continue;
+            std::string type = item.at("type").as_string();
+            std::string role = item.at("role").as_string();
+            if ((type.empty() || type == "message") && (role == "system" || role == "developer")) {
+                append_sys(extract_responses_text(item.at("content")));
+            }
+        }
+    }
+
+    std::string prompt;
+    prompt.reserve(4096);
+    append_system_and_tools(prompt, tools, merged_system, build_reasoning_instruction(enable_thinking, effort));
+
+    std::string affinity_seed = merged_system;
+
+    struct PendingAssistant {
+        bool active = false;
+        std::string thinking;
+        std::string text;
+        std::vector<std::pair<std::string, Json>> calls;
+    } pending_asst;
+    std::vector<std::string> pending_tool_outputs;
+
+    auto flush_assistant = [&]() {
+        if (!pending_asst.active) return;
+        prompt.append("<|im_start|>assistant\n<think>\n");
+        prompt.append(trim(pending_asst.thinking));
+        prompt.append("\n</think>\n\n");
+        std::string body = trim(pending_asst.text);
+        prompt.append(body);
+        for (size_t i = 0; i < pending_asst.calls.size(); ++i) {
+            if (i == 0) {
+                if (!body.empty()) prompt.append("\n\n");
+            } else {
+                prompt.push_back('\n');
+            }
+            append_tool_call_xml(prompt, pending_asst.calls[i].first, pending_asst.calls[i].second);
+        }
+        prompt.append("<|im_end|>\n");
+        pending_asst = PendingAssistant{};
+    };
+
+    auto flush_tool_outputs = [&]() {
+        if (pending_tool_outputs.empty()) return;
+        prompt.append("<|im_start|>user");
+        for (const auto& tr : pending_tool_outputs) {
+            prompt.append("\n<tool_response>\n");
+            prompt.append(trim(tr));
+            prompt.append("\n</tool_response>");
+        }
+        prompt.append("<|im_end|>\n");
+        pending_tool_outputs.clear();
+    };
+
+    if (input->is_string()) {
+        std::string text = trim(input->as_string());
+        if (affinity_seed.size() < 512) affinity_seed.append(text.substr(0, 256));
+        prompt.append("<|im_start|>user\n");
+        prompt.append(text);
+        prompt.append("<|im_end|>\n");
+    } else if (input->is_array()) {
+        for (const auto& item : input->as_array()) {
+            if (!item.is_object()) continue;
+            std::string type = item.at("type").as_string();
+            std::string role = item.at("role").as_string();
+
+            if ((type.empty() || type == "message") && (role == "system" || role == "developer")) {
+                continue;
+            }
+            if ((type.empty() || type == "message") && role == "user") {
+                flush_assistant();
+                std::string text = trim(extract_responses_text(item.at("content")));
+                if (!pending_tool_outputs.empty()) {
+                    prompt.append("<|im_start|>user");
+                    for (const auto& tr : pending_tool_outputs) {
+                        prompt.append("\n<tool_response>\n");
+                        prompt.append(trim(tr));
+                        prompt.append("\n</tool_response>");
+                    }
+                    if (!text.empty()) {
+                        prompt.push_back('\n');
+                        prompt.append(text);
+                    }
+                    prompt.append("<|im_end|>\n");
+                    pending_tool_outputs.clear();
+                } else {
+                    if (affinity_seed.size() < 512) affinity_seed.append(text.substr(0, 256));
+                    prompt.append("<|im_start|>user\n");
+                    prompt.append(text);
+                    prompt.append("<|im_end|>\n");
+                }
+            } else if ((type.empty() || type == "message") && role == "assistant") {
+                flush_tool_outputs();
+                pending_asst.active = true;
+                std::string text = extract_responses_text(item.at("content"));
+                if (!text.empty()) {
+                    if (!pending_asst.text.empty()) pending_asst.text.push_back('\n');
+                    pending_asst.text.append(text);
+                }
+            } else if (type == "reasoning") {
+                flush_tool_outputs();
+                pending_asst.active = true;
+                std::string rtext;
+                if (const Json* sum = item.find("summary")) rtext = extract_responses_text(*sum);
+                if (rtext.empty()) {
+                    if (const Json* c = item.find("content")) rtext = extract_responses_text(*c);
+                }
+                if (!rtext.empty()) {
+                    if (!pending_asst.thinking.empty()) pending_asst.thinking.push_back('\n');
+                    pending_asst.thinking.append(rtext);
+                }
+            } else if (type == "function_call") {
+                flush_tool_outputs();
+                pending_asst.active = true;
+                std::string name = item.at("name").as_string();
+                Json args = Json::object();
+                if (const Json* raw_args = item.find("arguments")) {
+                    if (raw_args->is_string()) {
+                        Json parsed;
+                        if (try_parse_json(raw_args->as_string(), parsed, nullptr) && parsed.is_object()) {
+                            args = std::move(parsed);
+                        } else if (!raw_args->as_string().empty()) {
+                            args["input"] = raw_args->as_string();
+                        }
+                    } else if (raw_args->is_object()) {
+                        args = *raw_args;
+                    }
+                }
+                pending_asst.calls.emplace_back(std::move(name), std::move(args));
+            } else if (type == "custom_tool_call") {
+                flush_tool_outputs();
+                pending_asst.active = true;
+                std::string name = item.at("name").as_string();
+                Json args = Json::object();
+                args["input"] = item.at("input").as_string();
+                pending_asst.calls.emplace_back(std::move(name), std::move(args));
+            } else if (type == "function_call_output" || type == "custom_tool_call_output") {
+                flush_assistant();
+                std::string result_text;
+                if (const Json* out_val = item.find("output")) {
+                    if (out_val->is_string()) result_text = out_val->as_string();
+                    else if (out_val->is_array()) result_text = extract_responses_text(*out_val);
+                    if (result_text.empty() && !out_val->is_null()) result_text = out_val->dump();
+                }
+                pending_tool_outputs.push_back(std::move(result_text));
+            }
+        }
+        flush_assistant();
+        flush_tool_outputs();
+    } else {
+        throw std::invalid_argument("input must be a string or an array");
+    }
+
+    append_generation_prefix(prompt, enable_thinking, force_any_tool, forced_tool_name, out);
     out.text = std::move(prompt);
     out.session_affinity_key = sha256_hex(affinity_seed).substr(0, 16);
     return out;

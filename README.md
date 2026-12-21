@@ -9,7 +9,7 @@
 面向 **Google Colab NVIDIA L4 (`sm_89`, 24 GB)** 与 Ada GPU 的 **纯 C++20 / CUDA 全源码自包含、零 Python 运行时** `Qwen4-35B-A3B` 上游推理节点，可直接作为你上层调度网关的 Anthropic 上游后端：
 
 - **全栈纯 C++20 / CUDA（零 Python、零外部三方库）**：仓库包含底层 C++/CUDA 引擎源码（`engine/`，`Basalt-Ada` `sm_89` + `qwen4exp` + `DFlash2`）与上层 C++20 服务端源码（`cpp/`，`qwen4-gateway`，Linux 仅链接系统库与 `pthread`，Windows 仅链接系统内置 `WinSock2`/`WinHTTP`/`BCrypt`/`Shell32`），通过系统管道直连 `basalt --serve`，内置 `BASALTMF` v2 校验器与原生 Qwen4 BPE 编解码器。
-- **完整 Anthropic Messages API + 可控思考开关**：原生实现 `POST /v1/messages`（流式 SSE 与非流式、`thinking` 思考块、`tool_use`/`tool_result`/`tool_choice`、`stop_sequences`）、`POST /v1/messages/count_tokens`、`GET /v1/models`、`/health` 与 `/v1/status`。默认 `BASALT_THINKING_MODE=off`（可配置 `off|auto|on`），屏蔽客户端 `adaptive` 思考膨胀，直出代码与工具调用，专为高速执行层（Executor）设计。
+- **双协议原生支持（Anthropic Messages + OpenAI Responses）+ 可控思考开关**：原生实现 `POST /v1/messages`（适配 Claude Code / `pi`）与 `POST /v1/responses`（适配 OpenAI Codex CLI，支持流式 SSE 生命周期、普通 `function_call` 与自由格式 `custom_tool_call`/`apply_patch`）、`POST /v1/messages/count_tokens`、`GET /v1/models`、`/health` 与 `/v1/status`。默认 `BASALT_THINKING_MODE=off`（可配置 `off|auto|on`），屏蔽客户端思考膨胀，直出代码与工具调用，专为高速执行层（Executor）设计。
 - **单 API Key 鉴权 + Cloudflare Tunnel 常驻保活**：单实例只需配置一把上游 API Key（`x-api-key` / `Authorization: Bearer`，SHA-256 常量时间校验），配合 [scripts/colab-l4-service.sh](scripts/colab-l4-service.sh) 提供 Cloudflare Tunnel 公网透传与 12 秒快抢 / 60 秒保活 Watchdog。
 
 ---
@@ -30,15 +30,16 @@
 
 ## 推荐 Agent Harness 与能力评测
 
-完整三方 Harness 对比与五维能力边界报告见 **[docs/agent-evaluation.md](docs/agent-evaluation.md)**，接入配置手册见 **[docs/cookbook/claude-code-and-pi-harness.md](docs/cookbook/claude-code-and-pi-harness.md)**：
+完整四方 Harness 对比与五维能力边界报告见 **[docs/agent-evaluation.md](docs/agent-evaluation.md)**，接入配置手册见 **[Claude Code & `pi` 指南](docs/cookbook/claude-code-and-pi-harness.md)** 与 **[OpenAI Codex CLI 指南](docs/cookbook/codex-harness.md)**：
 
-| Harness | 推荐定位 | 实测表现（Colab L4 `thinking=off` / `low`） |
-|---|---|---|
-| **[Claude Code](https://docs.anthropic.com/en/docs/claude-code/overview)** | **推荐主力（军师主控 + Qwen4 执行子代理）** | 5 文件 C++20 KV/WAL 与 7,001 行 20 文件仓库均 `0` 工具错误 100% 通过；配合军师 Todo 拆解与 `BASALT_THINKING_MODE=off`，异步 DAG 实测 `18/18` 全过 |
-| **[`pi`](https://github.com/badlogic/pi-mono/tree/main/packages/coding-agent)** (`@mariozechner/pi-coding-agent`) | **推荐轻量极速执行器** | 极低系统提示词开销，暖态 `192–196 tok/s`（前缀命中 `99.8%`）；配合军师方案 `102.55s`、`0` 工具错误、`19/19`（含全部隐藏对抗测试）100% 通过 |
-| **[`omp`](https://omp.sh/)** (`19.8.6`) | 不推荐 | `--thinking low` 易陷入过度思考超时，`--thinking off` 出现多次 `edit` 匹配失败与异步缺陷 |
+| Harness | 推荐定位 | 协议 | 实测表现（Colab L4 `thinking=off` / `low`） |
+|---|---|---|---|
+| **[Claude Code](https://docs.anthropic.com/en/docs/claude-code/overview)** | **行业标杆主力（军师主控 + Qwen4 执行子代理）** | `/v1/messages` | 5 文件 C++20 KV/WAL 与 7,001 行 20 文件仓库均 `0` 工具错误 100% 通过；配合军师 Todo 拆解，异步 DAG 实测 `18/18` 全过 |
+| **[OpenAI Codex CLI](https://github.com/openai/codex)** (`0.179.0`) | **行业标杆主力（军师主控 + `qwen4_executor` 子代理）** | `/v1/responses` | 同题异步 DAG 实测 **`83.16s` 全场最快**、前缀缓存命中 `93.1%`、`apply_patch` 补丁零错误、**`12/12`（含全部隐藏对抗测试）100% 通过** |
+| **[`pi`](https://github.com/badlogic/pi-mono/tree/main/packages/coding-agent)** (`@mariozechner/pi-coding-agent`) | **推荐轻量极速执行器** | `/v1/messages` | 极低系统提示词开销，暖态 `192–196 tok/s`（前缀命中 `99.8%`）；配合军师方案 `102.55s`、`0` 工具错误、`19/19` 全过 |
+| **[`omp`](https://omp.sh/)** (`19.8.6`) | 不推荐 | `/v1/messages` | `--thinking low` 易陷入过度思考超时，`--thinking off` 出现多次 `edit` 匹配失败与异步缺陷 |
 
-> **统一推荐架构**：在前置聚合网关用同一把 API Key 暴露两个模型——**Claude Code 主会话固定 `GLM-5.3`**（负责 Plan Mode、架构拆解、`TodoWrite` 与最终 Review），并将 **`qwen4-executor` 专用执行 Subagent**（及快速辅助槽位）统一路由到 `Qwen4-35B-A3B`（默认 `BASALT_THINKING_MODE=off`）。单条 Todo 控制在 `200–600` 行 / `2–5` 文件 + 明确测试命令，可稳定串联完成 **`2,000–3,000+` 行**工程任务；连续 2 轮同一测试未过时立刻交回主会话诊断。完整配置见 [docs/cookbook/claude-code-and-pi-harness.md](docs/cookbook/claude-code-and-pi-harness.md)。
+> **统一推荐架构（Claude Code & Codex 通用）**：在前置聚合网关用**同一把 API Key** 暴露两个模型——**主会话固定 `GLM-5.3`**（负责规划、架构拆解、TodoList 与最终 Review），将专用执行子代理 **`qwen4-executor` / `qwen4_executor`** 路由到 `Qwen4-35B-A3B`（默认 `BASALT_THINKING_MODE=off`）。单条 Todo 控制在 `200–600` 行 / `2–5` 文件 + 明确测试命令，可稳定串联完成 **`2,000–3,000+` 行**工程任务；连续 2 轮同一测试未过时立刻交回主会话诊断。完整配置见 [docs/cookbook/claude-code-and-pi-harness.md](docs/cookbook/claude-code-and-pi-harness.md) 与 [docs/cookbook/codex-harness.md](docs/cookbook/codex-harness.md)。
 
 ---
 
@@ -108,8 +109,9 @@ make up
 - **系统架构（纯 C++20 零依赖上游节点）**：[docs/architecture.md](docs/architecture.md)
 - **环境变量与硬件预设字典**：[docs/configuration.md](docs/configuration.md)
 - **Colab L4 实测性能基准**：[docs/benchmarks.md](docs/benchmarks.md)
-- **Agent Harness 评测与能力边界报告（Claude Code / `pi` / `omp`）**：[docs/agent-evaluation.md](docs/agent-evaluation.md)
+- **Agent Harness 评测与能力边界报告（Claude Code / Codex / `pi` / `omp`）**：[docs/agent-evaluation.md](docs/agent-evaluation.md)
 - **Claude Code（军师+执行层）与 `pi` 接入指南**：[docs/cookbook/claude-code-and-pi-harness.md](docs/cookbook/claude-code-and-pi-harness.md)
+- **OpenAI Codex CLI（`/v1/responses` 军师+执行层）接入指南**：[docs/cookbook/codex-harness.md](docs/cookbook/codex-harness.md)
 - **Colab L4 + CF Tunnel + Watchdog 手册**：[docs/cookbook/deploy-colab-l4-tunnel.md](docs/cookbook/deploy-colab-l4-tunnel.md)
 - **RTX 4090 / 4080 / L4 部署手册**：[docs/cookbook/deploy-rtx4090-and-l4.md](docs/cookbook/deploy-rtx4090-and-l4.md)
 - **`.basalt` 模型包说明**：[docs/cookbook/build-basalt-pack.md](docs/cookbook/build-basalt-pack.md)
