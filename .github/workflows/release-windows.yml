@@ -31,12 +31,12 @@ jobs:
         with:
           arch: x64
 
-      - name: Build and test C++20 qwen4-gateway (Windows x64)
+      - name: Build and test C++20 qwen4-gateway unit/E2E suite (Windows x64)
         shell: pwsh
         run: |
-          cmake -S . -B build-gateway -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-gateway --parallel
-          ctest --test-dir build-gateway --output-on-failure -V
+          cmake -S . -B build-tests -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-tests --parallel
+          ctest --test-dir build-tests --output-on-failure -V
 
       - name: Install CUDA 13.0 Toolkit
         uses: Jimver/cuda-toolkit@v0.2.36
@@ -54,27 +54,25 @@ jobs:
           "$env:CUDA_PATH\nvvm\bin\x64" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           & "$env:CUDA_PATH\bin\nvcc.exe" --version
 
-      - name: Build vendored Basalt-Ada engine (sm_${{ env.CUDA_ARCH }}, qwen4exp)
+      - name: Build single all-in-one qwen4-gateway.exe (embedded Basalt-Ada sm_${{ env.CUDA_ARCH }})
         shell: pwsh
         run: |
-          $env:PATH = "$env:CUDA_PATH\bin;$env:CUDA_PATH\bin\x64;$env:PATH"
-          cmake -S engine -B build-engine -G Ninja `
+          $env:PATH = "$env:CUDA_PATH\bin;$env:CUDA_PATH\bin\x64;$env:CUDA_PATH\nvvm\bin;$env:CUDA_PATH\nvvm\bin\x64;$env:PATH"
+          cmake -S . -B build-single -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
+            -DQWEN4_EMBED_ENGINE=ON `
+            -DQWEN4_BUILD_TESTS=OFF `
             "-DCMAKE_CUDA_ARCHITECTURES=$($env:CUDA_ARCH)" `
-            -DBASALT_MODELS=qwen4exp `
-            -DBUILD_TESTING=OFF
-          cmake --build build-engine --target basalt --parallel
+            -DBASALT_MODELS=qwen4exp
+          cmake --build build-single --target qwen4-gateway --parallel
 
-      - name: Package portable Windows release zip
+      - name: Package single-executable portable Windows release zip
         shell: pwsh
         run: |
           $pkg = "qwen4-basalt-windows-sm$($env:CUDA_ARCH)-x64"
           New-Item -ItemType Directory -Force -Path "$pkg\profiles", "$pkg\models" | Out-Null
 
-          Copy-Item "build-gateway\qwen4-gateway.exe" "$pkg\qwen4-gateway.exe"
-          $basaltExe = Get-ChildItem -Path "engine\bin\basalt.exe", "build-engine\basalt.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $basaltExe) { throw "basalt.exe not found after build" }
-          Copy-Item $basaltExe.FullName "$pkg\basalt.exe"
+          Copy-Item "build-single\qwen4-gateway.exe" "$pkg\qwen4-gateway.exe"
           Copy-Item "profiles\qwen4exp-40x256.prof" "$pkg\profiles\qwen4exp-40x256.prof"
 
           $dllDirs = @("$env:CUDA_PATH\bin\x64", "$env:CUDA_PATH\bin") | Where-Object { Test-Path $_ }
@@ -91,21 +89,17 @@ jobs:
             }
           }
 
-          @"
-          @echo off
-          setlocal
-          cd /d "%~dp0"
-          echo ============================================================
-          echo  Qwen4-35B-A3B Basalt-Ada C++20 Gateway + WebUI (Ada sm_$($env:CUDA_ARCH))
-          echo  WebUI: http://127.0.0.1:8000
-          echo ============================================================
-          qwen4-gateway.exe ui --host 127.0.0.1 --port 8000 --open-browser
-          pause
-          "@ | Set-Content -Path "$pkg\start-webui.bat" -Encoding ASCII
+          $exes = Get-ChildItem -Path $pkg -Recurse -Filter "*.exe"
+          if ($exes.Count -ne 1 -or $exes[0].Name -ne "qwen4-gateway.exe") {
+            throw "Expected exactly one executable (qwen4-gateway.exe) in $pkg, found: $($exes.Name -join ', ')"
+          }
 
           @"
           Qwen4-35B-A3B Basalt-Ada Portable Windows Release (CUDA sm_$($env:CUDA_ARCH))
           ======================================================================
+
+          Single executable (`qwen4-gateway.exe`): embeds both the C++20 API gateway / WebUI
+          and the full C++/CUDA Basalt-Ada inference engine (zero Python, zero separate basalt.exe).
 
           1. Requirements:
              - NVIDIA RTX 4060 Ti 16GB / 4070 / 4080 / 4090 / L4 (Ada Lovelace sm_89)
@@ -113,13 +107,12 @@ jobs:
              - 32 GB+ System RAM for 16 GB VRAM cards (hot experts in VRAM, cold experts in RAM)
 
           2. Quick Start (WebUI + ModelScope Download):
-             - Double-click start-webui.bat (opens http://127.0.0.1:8000 automatically)
+             - Double-click qwen4-gateway.exe (opens http://127.0.0.1:18080 automatically)
                or run: qwen4-gateway.exe ui --port 8000 --open-browser
-               (direct `qwen4-gateway.exe ui` defaults to http://127.0.0.1:18080)
              - In the ModelScope / Mirror panel, enter a repository or HTTPS URL and click Download.
              - Select preset "auto" (selects rtx4060ti-16g on 4060 Ti 16GB) and click Start.
 
-          3. Headless CLI Mode (Anthropic /v1/messages only, WebUI disabled):
+          3. Headless CLI Mode (Anthropic /v1/messages & OpenAI /v1/responses only, WebUI disabled):
              qwen4-gateway.exe serve --model models\Qwen4-35B-A3B-Q4_K_M.basalt --preset auto --host 127.0.0.1 --port 18080
 
           4. Optional Tuning Environment Variables:

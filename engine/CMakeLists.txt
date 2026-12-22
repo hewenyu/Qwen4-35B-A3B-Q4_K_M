@@ -941,16 +941,20 @@ add_library(serve_shared STATIC src/program/serve/commands.cpp
 target_include_directories(serve_shared PUBLIC include PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(serve_shared PUBLIC tiers model engine_session grammar tokenizer spec ${_gpu_runtime_target})
 
-add_executable(basalt src/program/generate.cpp
-                       src/program/generate/adapter.cpp
-                       src/program/generate/configure.cpp
-                       src/program/cli/arguments.cpp
-                       src/program/cli/serve.cpp
-                       src/program/cli/startup.cpp
-                       src/program/cli/gpu.cpp)
+add_library(basalt_runtime STATIC
+            src/program/generate/adapter.cpp
+            src/program/generate/configure.cpp
+            src/program/cli/arguments.cpp
+            src/program/cli/serve.cpp
+            src/program/cli/startup.cpp
+            src/program/cli/gpu.cpp)
+target_include_directories(basalt_runtime PUBLIC src/program PRIVATE ${_gpu_include_directories})
+target_link_libraries(basalt_runtime PUBLIC models serve_shared engine_session ${_gpu_runtime_target})
+
+add_executable(basalt src/program/generate.cpp)
 basalt_ship_to_bin(basalt)
 target_include_directories(basalt PRIVATE ${_gpu_include_directories})
-target_link_libraries(basalt PRIVATE models serve_shared engine_session ${_gpu_runtime_target})
+target_link_libraries(basalt PRIVATE basalt_runtime)
 basalt_embed_manifest(basalt)
 # `basalt serve` runs the Python server from the directory above bin/; the engine reads its expert profiles from data/profiles
 

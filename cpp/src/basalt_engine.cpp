@@ -215,6 +215,10 @@ bool BasaltEngine::spawn_child(std::string* error) {
     SetHandleInformation(out_read, HANDLE_FLAG_INHERIT, 0);
 
     std::string cmdline = quote_win_arg(options_.basalt_bin);
+    for (const auto& a : options_.worker_prefix_args) {
+        cmdline.push_back(' ');
+        cmdline.append(quote_win_arg(a));
+    }
     for (const auto& a : cli_args) {
         cmdline.push_back(' ');
         cmdline.append(quote_win_arg(a));
@@ -283,8 +287,9 @@ bool BasaltEngine::spawn_child(std::string* error) {
         ::close(out_pipe[1]);
 
         std::vector<char*> argv;
-        argv.reserve(cli_args.size() + 2);
+        argv.reserve(options_.worker_prefix_args.size() + cli_args.size() + 2);
         argv.push_back(const_cast<char*>(options_.basalt_bin.c_str()));
+        for (auto& a : options_.worker_prefix_args) argv.push_back(const_cast<char*>(a.c_str()));
         for (auto& a : cli_args) argv.push_back(const_cast<char*>(a.c_str()));
         argv.push_back(nullptr);
 

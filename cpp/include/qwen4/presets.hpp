@@ -31,6 +31,7 @@ struct HardwarePreset {
 struct EngineLaunchOptions {
     std::string preset_name = "auto";
     std::string basalt_bin = "/opt/basalt/bin/basalt";
+    std::vector<std::string> worker_prefix_args;
     std::string model_path = "/models/Qwen4-35B-A3B-Q4_K_M.basalt";
     std::string model_alias = "Qwen4-35B-A3B";
     std::string gpu = "0";

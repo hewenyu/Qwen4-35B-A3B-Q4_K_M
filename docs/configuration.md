@@ -1,6 +1,6 @@
 # Configuration Reference
 
-`qwen4-gateway` reads `BASALT_*` environment variables (or CLI flags), selects a hardware preset from `preset_registry()` (`cpp/src/presets.cpp`), and spawns `basalt --serve` over Win32 pipes (`CreateProcessA`) on Windows or POSIX pipes on Linux. When the configured binary path does not exist, `qwen4-gateway` resolves a sibling `basalt.exe` / `basalt` binary next to itself; launching `qwen4-gateway.exe` with no arguments on Windows enters `ui` mode.
+`qwen4-gateway` reads `BASALT_*` environment variables (or CLI flags), selects a hardware preset from `preset_registry()` (`cpp/src/presets.cpp`), and drives the inference engine over Win32 pipes (`CreateProcessA`) on Windows or POSIX pipes on Linux. When built with `-DQWEN4_EMBED_ENGINE=ON` (the portable Windows release), `qwen4-gateway.exe` embeds `Basalt-Ada` directly and spawns itself via `--basalt-worker` so only a single executable is shipped while preserving full VRAM cleanup on stop/reconfigure; launching `qwen4-gateway.exe` with no arguments on Windows enters `ui` mode and opens the browser.
 
 ## Hardware presets (`BASALT_PRESET`)
 

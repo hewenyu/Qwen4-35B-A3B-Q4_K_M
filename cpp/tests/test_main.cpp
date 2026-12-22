@@ -440,6 +440,7 @@ void test_end_to_end_upstream_anthropic_node() {
 
     qwen4::EngineLaunchOptions opts;
     opts.basalt_bin = QWEN4_MOCK_BASALT_PATH;
+    opts.worker_prefix_args = {"--basalt-worker"};
     opts.model_path = pack_path.string();
     opts.parallel_slots = 2;
     opts.kv_mode = "int8";

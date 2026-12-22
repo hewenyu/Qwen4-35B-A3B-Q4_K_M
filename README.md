@@ -43,13 +43,13 @@
 
 ---
 
-## Windows 台式机（RTX 4060 Ti 16GB / Ada 40 系）一键运行
+## Windows 台式机（RTX 4060 Ti 16GB / Ada 40 系）单文件一键运行
 
-GitHub Actions 工作流 [.github/workflows/release-windows.yml](.github/workflows/release-windows.yml) 自动构建 `qwen4-basalt-windows-sm89-x64.zip` 便携包（含 `qwen4-gateway.exe`、`basalt.exe`、CUDA 13.0 DLL、`qwen4exp-40x256.prof` 与 `start-webui.bat`）：
+GitHub Actions 工作流 [.github/workflows/release-windows.yml](.github/workflows/release-windows.yml) 以 `-DQWEN4_EMBED_ENGINE=ON` 将 C++20 网关/WebUI 与完整 C++/CUDA `Basalt-Ada` 引擎编译为**单一入口可执行文件 `qwen4-gateway.exe`**（无多余 `.exe` 或 `.bat`，包内仅含 `qwen4-gateway.exe`、CUDA 13.0 运行时 DLL 与热点专家配置 `qwen4exp-40x256.prof`）：
 
-1. 下载并解压 Windows Release 压缩包，双击 `start-webui.bat`（自动以 `--port 8000` 打开 `http://127.0.0.1:8000`；直接运行 `qwen4-gateway.exe ui` 默认监听 `http://127.0.0.1:18080`）。
+1. 下载并解压 Windows Release 压缩包，直接双击 **`qwen4-gateway.exe`**（自动打开 `http://127.0.0.1:18080` 控制面板；内部通过 `--basalt-worker` 隔离拉起自身内置引擎，确保卸载显存彻底归零）。
 2. 在 WebUI 的魔搭 (ModelScope) / 国内镜像面板输入仓库或 HTTPS 地址即可断点续传下载模型并查看实时进度。
-3. 选择预设 `auto`（自动匹配 `rtx4060ti-16g`），点击启动服务即可接入 Anthropic 客户端；无头公网部署请使用 `qwen4-gateway serve`（默认关闭 WebUI 控制接口）。
+3. 选择预设 `auto`（自动匹配 `rtx4060ti-16g`），点击启动服务即可接入 Claude Code / Codex / `pi`；无头公网部署请使用 `qwen4-gateway.exe serve`（默认关闭 WebUI 控制接口）。
 
 ---
 

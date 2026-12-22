@@ -21,7 +21,7 @@ Status: implemented
    - Embed a single-binary HTML/JS WebUI (`cpp/include/qwen4/webui.hpp`, `qwen4-gateway ui`) disabled by default (`404`) in `serve` mode, authenticated via API key when configured, and protected against localhost CSRF (same-origin + `application/json` + no wildcard CORS on `/api/*`).
    - Add typed `ThinkingMode` (`BASALT_THINKING_MODE=off|auto|on`, default `off`) so Claude Code / Codex / `pi` callers get fast, direct text + tool execution without multi-thousand-token `<think>` loops (`auto` caps unspecified `adaptive` effort to `low`).
    - Add native OpenAI Responses API (`POST /v1/responses`, streaming SSE + non-streaming JSON) alongside Anthropic `POST /v1/messages` in `qwen4_protocol.cpp` and `http_server.cpp`, handling both `function_call` and Codex freeform `custom_tool_call` (`apply_patch`) with zero third-party libraries.
-   - Add `.github/workflows/release-windows.yml` to build and package portable Windows `sm_89` releases (`qwen4-gateway.exe`, `basalt.exe`, CUDA 13.0 DLLs from `bin/x64`, profile, `start-webui.bat`) with strict non-empty DLL verification.
+   - Add `.github/workflows/release-windows.yml` using `-DQWEN4_EMBED_ENGINE=ON` (linking `engine/`'s `basalt_runtime` directly into `qwen4-gateway.exe` with internal `--basalt-worker` self-reexec for crash/VRAM isolation) to publish a single-executable portable Windows `sm_89` zip (`qwen4-gateway.exe` only, verified CUDA 13.0 runtime DLLs, and hot-expert profile).
 
 ## Alternatives considered
 

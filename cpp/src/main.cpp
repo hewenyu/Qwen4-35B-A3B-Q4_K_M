@@ -14,6 +14,12 @@
 #endif
 #include <windows.h>
 #include <shellapi.h>
+#else
+#include <unistd.h>
+#endif
+
+#ifdef QWEN4_EMBED_ENGINE
+#include "generate/run.hpp"
 #endif
 
 #include "qwen4/basalt_engine.hpp"
@@ -138,13 +144,44 @@ int cmd_render_args(int argc, char** argv) {
     }
 }
 
+std::filesystem::path current_executable_path(const char* argv0) {
+#ifdef _WIN32
+    char buf[4096];
+    DWORD n = GetModuleFileNameA(nullptr, buf, static_cast<DWORD>(sizeof(buf)));
+    if (n > 0 && n < sizeof(buf)) {
+        return std::filesystem::path(std::string(buf, n));
+    }
+#elif defined(__linux__)
+    char buf[4096];
+    ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        return std::filesystem::path(buf);
+    }
+#endif
+    std::error_code ec;
+    if (argv0 && *argv0 != '\0') {
+        auto p = std::filesystem::weakly_canonical(std::filesystem::path(argv0), ec);
+        if (!ec && !p.empty()) return p;
+        return std::filesystem::path(argv0);
+    }
+    return {};
+}
+
 std::filesystem::path apply_portable_desktop_defaults(qwen4::EngineLaunchOptions& opts,
                                                       const char* argv0,
                                                       bool ui_mode) {
     std::error_code ec;
-    std::filesystem::path exe_dir = std::filesystem::path(argv0 ? argv0 : "").parent_path();
+    std::filesystem::path exe_path = current_executable_path(argv0);
+    std::filesystem::path exe_dir = exe_path.parent_path();
     if (exe_dir.empty()) exe_dir = std::filesystem::current_path(ec);
     if (!std::filesystem::is_regular_file(opts.basalt_bin, ec)) {
+#ifdef QWEN4_EMBED_ENGINE
+        if (!exe_path.empty()) {
+            opts.basalt_bin = exe_path.string();
+            opts.worker_prefix_args = {"--basalt-worker"};
+        }
+#else
 #ifdef _WIN32
         auto local_bin = exe_dir / "basalt.exe";
 #else
@@ -153,6 +190,7 @@ std::filesystem::path apply_portable_desktop_defaults(qwen4::EngineLaunchOptions
         if (std::filesystem::is_regular_file(local_bin, ec)) {
             opts.basalt_bin = local_bin.string();
         }
+#endif
     }
 #ifdef _WIN32
     const bool use_portable_paths = true;
@@ -203,7 +241,10 @@ int cmd_serve(int argc, char** argv, bool ui_mode = false) {
             if (a == "--host") srv_cfg.host = next();
             else if (a == "--port") srv_cfg.port = std::stoi(next());
             else if (a == "--model") opts.model_path = next();
-            else if (a == "--basalt-bin") opts.basalt_bin = next();
+            else if (a == "--basalt-bin") {
+                opts.basalt_bin = next();
+                opts.worker_prefix_args.clear();
+            }
             else if (a == "--preset") opts.preset_name = next();
             else if (a == "--parallel") opts.parallel_slots = std::stoi(next());
             else if (a == "--kv") opts.kv_mode = next();
@@ -312,6 +353,16 @@ int cmd_ui(int argc, char** argv) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef QWEN4_EMBED_ENGINE
+    if (argc >= 2 && std::string_view(argv[1]) == "--basalt-worker") {
+        std::vector<char*> worker_argv;
+        worker_argv.reserve(static_cast<size_t>(argc));
+        worker_argv.push_back(argv[0]);
+        for (int i = 2; i < argc; ++i) worker_argv.push_back(argv[i]);
+        worker_argv.push_back(nullptr);
+        return basalt::program::generate::run(static_cast<int>(worker_argv.size() - 1), worker_argv.data());
+    }
+#endif
     if (argc < 2) {
 #ifdef _WIN32
         return cmd_ui(argc, argv);
