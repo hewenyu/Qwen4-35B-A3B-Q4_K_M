@@ -3,6 +3,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -10,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "basalt/program/tokenizer.hpp"
@@ -22,8 +24,8 @@ namespace qwen4 {
 
 struct GenerationRequest {
     std::string prompt;
-    std::vector<ImageAttachment> images;
-    std::string image_sentinel_prefix;
+    std::vector<MediaAttachment> media;
+    std::string media_sentinel_prefix;
     int64_t max_new_tokens = 1024;
     double temperature = 0.0;
     double top_p = 1.0;
@@ -60,6 +62,7 @@ struct EngineStats {
     std::string engine_commit;
     int parallel_slots = 1;
     bool vision_enabled = false;
+    bool video_enabled = false;
 };
 
 class BasaltEngine {
@@ -106,6 +109,18 @@ private:
         GenerationResult result;
     };
 
+    struct EncodedMediaMeta {
+        bool is_video = false;
+        int64_t groups = 1;
+        int64_t tokens_per_group = 0;
+        std::vector<double> times;
+    };
+
+    struct MediaCacheEntry {
+        EncodedMediaMeta meta;
+        std::vector<uint8_t> emb_bytes;
+    };
+
     bool spawn_child(std::string* error);
     void reader_loop();
     bool write_all(const void* data, size_t len);
@@ -114,8 +129,20 @@ private:
     void fail_all_pending(const std::string& reason);
     bool encode_images_rpc(const std::vector<std::filesystem::path>& img_paths,
                            const std::vector<std::filesystem::path>& emb_paths,
-                           std::vector<int64_t>& out_token_counts,
+                           std::vector<EncodedMediaMeta>& out_metas,
                            std::string* error);
+    bool encode_video_rpc(const std::filesystem::path& video_path,
+                          const std::filesystem::path& emb_path,
+                          const MediaAttachment& spec,
+                          EncodedMediaMeta& out_meta,
+                          std::string* error);
+    bool lookup_media_cache(const std::string& key,
+                            const std::filesystem::path& emb_path,
+                            EncodedMediaMeta& out_meta);
+    void store_media_cache(const std::string& key,
+                           const std::filesystem::path& emb_path,
+                           const EncodedMediaMeta& meta);
+    void clear_media_cache();
 
     EngineLaunchOptions options_;
     HardwarePreset preset_;
@@ -143,6 +170,7 @@ private:
     bool local_tokenizer_ready_ = false;
     int32_t vision_start_id_ = -1;
     int32_t image_pad_id_ = -1;
+    int32_t video_pad_id_ = -1;
     int32_t vision_end_id_ = -1;
     std::string start_error_;
     int64_t max_context_ = 0;
@@ -172,10 +200,16 @@ private:
     std::mutex enc_rpc_mu_;
     std::condition_variable enc_rpc_cv_;
     bool enc_rpc_waiting_ = false;
+    bool enc_rpc_is_video_ = false;
     size_t enc_rpc_expected_ = 0;
     bool enc_rpc_done_ = false;
-    std::vector<int64_t> enc_rpc_tokens_;
+    std::vector<EncodedMediaMeta> enc_rpc_metas_;
     std::string enc_rpc_error_;
+
+    std::mutex media_cache_mu_;
+    std::unordered_map<std::string, MediaCacheEntry> media_cache_;
+    std::deque<std::string> media_cache_order_;
+    size_t media_cache_bytes_ = 0;
 
     // Cumulative metrics
     std::atomic<int64_t> total_requests_{0};

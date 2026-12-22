@@ -102,14 +102,15 @@ void write_synthetic_pack(const std::filesystem::path& path, bool corrupt_sha = 
     vocab["<|image_pad|>"] = 13;
     vocab["<|vision_end|>"] = 14;
     vocab["<|im_start|>"] = 15;
+    vocab["<|video_pad|>"] = 16;
     for (int b = 0; b < 256; ++b) {
-        vocab[gpt2_byte_key(b)] = 16 + b;
+        vocab[gpt2_byte_key(b)] = 17 + b;
     }
     std::string vocab_bytes = vocab.dump();
 
     qwen4::Json types = qwen4::Json::array();
-    for (int i = 0; i < 16 + 256; ++i) {
-        const bool is_ctrl = (i == 3 || i == 7 || i == 9 || (i >= 11 && i <= 15));
+    for (int i = 0; i < 17 + 256; ++i) {
+        const bool is_ctrl = (i == 3 || i == 7 || i == 9 || (i >= 11 && i <= 16));
         types.push_back(is_ctrl ? 3 : 1);
     }
     std::string types_bytes = types.dump();
@@ -610,9 +611,11 @@ void test_end_to_end_upstream_anthropic_node() {
 
     const std::string kTinyPngB64 =
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const std::string kTinyMp4B64 = "AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDE=";
     auto r_health = http_call(port, "GET", "/health");
-    CHECK(r_health.status == 200 && qwen4::parse_json(r_health.body).at("vision").as_bool(),
-          "/health reports vision == true");
+    auto hj = qwen4::parse_json(r_health.body);
+    CHECK(r_health.status == 200 && hj.at("vision").as_bool() && hj.at("video").as_bool(),
+          "/health reports vision == true and video == true");
 
     auto r_vis_anth = http_call(
         port, "POST", "/v1/messages",
@@ -689,6 +692,53 @@ void test_end_to_end_upstream_anthropic_node() {
         R"({"model":"Qwen4-35B-A3B","max_tokens":16,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"***not-base64***"}}]}]})",
         "sk-upstream-secret");
     CHECK(r_vis_bad_b64.status == 400, "malformed base64 image rejected with 400");
+
+    auto r_vid_anth = http_call(
+        port, "POST", "/v1/messages",
+        std::string(R"({"model":"Qwen4-35B-A3B","max_tokens":64,"messages":[{"role":"user","content":[)") +
+            R"({"type":"video","source":{"type":"base64","media_type":"video/mp4","data":")" + kTinyMp4B64 +
+            R"("},"fps":1.5,"max_frames":16},{"type":"text","text":"Summarize this video."}]}]})",
+        "sk-upstream-secret");
+    CHECK(r_vid_anth.status == 200, "Anthropic base64 video returns 200: " + r_vid_anth.body);
+
+    auto r_vid_mixed = http_call(
+        port, "POST", "/v1/messages",
+        std::string(R"({"model":"Qwen4-35B-A3B","max_tokens":64,"messages":[{"role":"user","content":[)") +
+            R"({"type":"image","source":{"type":"base64","media_type":"image/png","data":")" + kTinyPngB64 +
+            R"("}},{"type":"video_url","video_url":{"url":"data:video/mp4;base64,)" + kTinyMp4B64 +
+            R"("},"fps":1.5,"max_frames":16},{"type":"text","text":"Compare image and video."}]}]})",
+        "sk-upstream-secret");
+    CHECK(r_vid_mixed.status == 200, "Anthropic mixed image+video (with cache hit) returns 200: " + r_vid_mixed.body);
+
+    auto r_vid_resp = http_call(
+        port, "POST", "/v1/responses",
+        std::string(R"({"model":"Qwen4-35B-A3B","max_output_tokens":64,"input":[{"role":"user","content":[)") +
+            R"({"type":"input_video","video_url":"data:video/mp4;base64,)" + kTinyMp4B64 +
+            R"(","fps":2.0},{"type":"input_text","text":"What happens in this clip?"}]}]})",
+        "sk-upstream-secret");
+    CHECK(r_vid_resp.status == 200, "Responses input_video returns 200: " + r_vid_resp.body);
+
+    auto r_vid_resp_file = http_call(
+        port, "POST", "/v1/responses",
+        std::string(R"({"model":"Qwen4-35B-A3B","max_output_tokens":64,"input":[{"role":"user","content":[)") +
+            R"({"type":"input_file","file_data":"data:video/mp4;base64,)" + kTinyMp4B64 +
+            R"("},{"type":"input_text","text":"Describe."}]}]})",
+        "sk-upstream-secret");
+    CHECK(r_vid_resp_file.status == 200, "Responses input_file data:video/mp4 returns 200: " + r_vid_resp_file.body);
+
+    auto r_vid_bad_url = http_call(
+        port, "POST", "/v1/responses",
+        R"({"model":"Qwen4-35B-A3B","input":[{"role":"user","content":[{"type":"input_video","video_url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ"}]}]})",
+        "sk-upstream-secret");
+    CHECK(r_vid_bad_url.status == 400, "remote HTTP video URL rejected with 400");
+
+    auto r_vid_bad_fps = http_call(
+        port, "POST", "/v1/messages",
+        std::string(R"({"model":"Qwen4-35B-A3B","max_tokens":16,"messages":[{"role":"user","content":[)") +
+            R"({"type":"video","source":{"type":"base64","media_type":"video/mp4","data":")" + kTinyMp4B64 +
+            R"("},"fps":120}]}]})",
+        "sk-upstream-secret");
+    CHECK(r_vid_bad_fps.status == 400, "out-of-range video fps rejected with 400");
 
     srv.stop();
 

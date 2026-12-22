@@ -47,6 +47,45 @@ int main(int argc, char** argv) {
             continue;
         }
 
+        if (line.rfind("ENCV ", 0) == 0) {
+            std::istringstream iss(line.substr(5));
+            std::vector<std::string> words;
+            for (std::string w; iss >> w;) words.push_back(std::move(w));
+            if (words.size() < 2) {
+                std::printf("ENC ERR expected ENCV <video> <output>\n");
+                std::fflush(stdout);
+                continue;
+            }
+            std::ifstream in(words[0], std::ios::binary);
+            std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            if (!in || data.empty()) {
+                std::printf("ENC ERR cannot read video %s\n", words[0].c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            constexpr int32_t kGroups = 2;
+            constexpr int32_t kToks = 4;
+            constexpr int32_t kNx = 2;
+            constexpr int32_t kNy = 2;
+            constexpr int32_t kEmbd = 8;
+            const int32_t hdr[5] = {0x31455653, kToks, kNx, kNy, kEmbd};
+            std::vector<float> rows(static_cast<size_t>(kToks * kEmbd), 0.5f);
+            std::ofstream out(words[1], std::ios::binary | std::ios::trunc);
+            for (int32_t g = 0; g < kGroups; ++g) {
+                out.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+                out.write(reinterpret_cast<const char*>(rows.data()),
+                          static_cast<std::streamsize>(rows.size() * sizeof(float)));
+            }
+            if (!out.good()) {
+                std::printf("ENC ERR cannot write video emb %s\n", words[1].c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            std::printf("ENC OK %d %d %d 2 0.5,1.5\n", kGroups, kNx, kNy);
+            std::fflush(stdout);
+            continue;
+        }
+
         if (line.rfind("ENC ", 0) == 0) {
             std::istringstream iss(line.substr(4));
             std::vector<std::string> words;
@@ -150,7 +189,7 @@ int main(int argc, char** argv) {
             size_t pad_runs = 0;
             bool in_run = false;
             for (int64_t tid : ids) {
-                if (tid == 13) {
+                if (tid == 13 || tid == 16) {
                     ++pad_count;
                     if (!in_run) {
                         ++pad_runs;

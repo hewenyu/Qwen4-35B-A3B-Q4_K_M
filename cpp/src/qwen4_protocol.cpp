@@ -18,8 +18,9 @@ constexpr std::string_view kFuncEnd = "</function>";
 constexpr std::string_view kParamStart = "<parameter=";
 constexpr std::string_view kParamEnd = "</parameter>";
 
-constexpr size_t kMaxImagesPerRequest = 16;
+constexpr size_t kMaxMediaPerRequest = 16;
 constexpr size_t kMaxImageBytes = 24 * 1024 * 1024;
+constexpr size_t kMaxVideoBytes = 128 * 1024 * 1024;
 
 std::string trim(std::string_view s) {
     size_t a = 0;
@@ -45,67 +46,150 @@ int base64_value(unsigned char c) {
     return -1;
 }
 
-std::string append_image_attachment(ImageAttachment img,
+void parse_video_sampling_options(const Json& obj, MediaAttachment& att) {
+    if (!obj.is_object()) return;
+    if (const Json* f = obj.find("fps"); f && f->is_number()) {
+        double v = f->as_double(0.0);
+        if (!(v > 0.0 && v <= 60.0)) {
+            throw std::invalid_argument("video fps must be in (0, 60]");
+        }
+        att.fps = v;
+    }
+    if (const Json* mf = obj.find("max_frames"); mf && mf->is_number()) {
+        int64_t v = mf->as_int(0);
+        if (v < 4 || v > 768) {
+            throw std::invalid_argument("video max_frames must be in [4, 768]");
+        }
+        att.max_frames = static_cast<int>(v);
+    }
+    if (const Json* mt = obj.find("max_tokens"); mt && mt->is_number()) {
+        int64_t v = mt->as_int(0);
+        if (v < 16 || v > 65536) {
+            throw std::invalid_argument("video max_tokens must be in [16, 65536]");
+        }
+        att.max_tokens = static_cast<int>(v);
+    }
+}
+
+std::string append_media_attachment(MediaAttachment att,
                                     std::string& sentinel_prefix,
-                                    std::vector<ImageAttachment>& images) {
-    if (img.bytes.empty()) {
-        throw std::invalid_argument("Image attachment decoded to zero bytes");
+                                    std::vector<MediaAttachment>& media) {
+    if (att.bytes.empty()) {
+        throw std::invalid_argument("Media attachment decoded to zero bytes");
     }
-    if (img.bytes.size() > kMaxImageBytes) {
-        throw std::invalid_argument("Image attachment exceeds 24 MiB limit");
+    const size_t limit = (att.kind == MediaKind::Video) ? kMaxVideoBytes : kMaxImageBytes;
+    if (att.bytes.size() > limit) {
+        throw std::invalid_argument(att.kind == MediaKind::Video
+                                        ? "Video attachment exceeds 128 MiB limit"
+                                        : "Image attachment exceeds 24 MiB limit");
     }
-    if (images.size() >= kMaxImagesPerRequest) {
-        throw std::invalid_argument("Too many images in a single request (max 16)");
+    if (media.size() >= kMaxMediaPerRequest) {
+        throw std::invalid_argument("Too many media attachments in a single request (max 16)");
     }
     if (sentinel_prefix.empty()) {
-        sentinel_prefix = "\x1eQWEN4_IMG_" + random_hex(8) + "_";
+        sentinel_prefix = "\x1eQWEN4_MEDIA_" + random_hex(8) + "_";
     }
-    const size_t idx = images.size();
-    images.push_back(std::move(img));
+    const size_t idx = media.size();
+    media.push_back(std::move(att));
     return sentinel_prefix + std::to_string(idx) + '\x1e';
 }
 
-ImageAttachment parse_anthropic_image_block(const Json& block) {
+MediaAttachment parse_source_media_block(const Json& block, MediaKind kind) {
     const Json* src = block.find("source");
     if (!src || !src->is_object()) {
-        throw std::invalid_argument("Anthropic image block requires a source object");
+        throw std::invalid_argument(kind == MediaKind::Video
+                                        ? "Video block requires a source or video_url field"
+                                        : "Anthropic image block requires a source object");
     }
     const std::string stype = to_lower(src->at("type").as_string());
+    MediaAttachment att;
+    att.kind = kind;
     if (stype == "base64") {
         std::string data = src->at("data").as_string();
         if (data.empty()) {
-            throw std::invalid_argument("Anthropic base64 image source requires non-empty data");
+            throw std::invalid_argument("Base64 media source requires non-empty data");
         }
-        ImageAttachment att;
         att.media_type = src->at("media_type").as_string();
-        att.bytes = decode_base64(data);
-        return att;
+        att.bytes = decode_base64(data, kind == MediaKind::Video ? kMaxVideoBytes : kMaxImageBytes);
+    } else if (stype == "url") {
+        att = parse_data_url_media(src->at("url").as_string(), kind);
+    } else {
+        throw std::invalid_argument("Unsupported media source type: " + stype);
     }
-    if (stype == "url") {
-        return parse_data_url_image(src->at("url").as_string());
+    if (kind == MediaKind::Video) {
+        parse_video_sampling_options(*src, att);
+        parse_video_sampling_options(block, att);
     }
-    throw std::invalid_argument("Unsupported Anthropic image source type: " + stype);
+    return att;
 }
 
-ImageAttachment parse_responses_image_block(const Json& block) {
+MediaAttachment parse_video_block(const Json& block) {
+    MediaAttachment att;
+    if (const Json* url_val = block.find("video_url")) {
+        if (url_val->is_string()) {
+            att = parse_data_url_media(url_val->as_string(), MediaKind::Video);
+        } else if (url_val->is_object()) {
+            att = parse_data_url_media(url_val->at("url").as_string(), MediaKind::Video);
+            parse_video_sampling_options(*url_val, att);
+        } else {
+            throw std::invalid_argument("video_url must be a data:video/...;base64,... string or object");
+        }
+        parse_video_sampling_options(block, att);
+        return att;
+    }
+    if (const Json* src = block.find("source"); src && src->is_object()) {
+        return parse_source_media_block(block, MediaKind::Video);
+    }
+    if (const Json* v = block.find("video"); v && v->is_string() && !v->as_string().empty()) {
+        att = parse_data_url_media(v->as_string(), MediaKind::Video);
+        parse_video_sampling_options(block, att);
+        return att;
+    }
+    for (const char* key : {"video_data", "file_data", "data"}) {
+        if (const Json* d = block.find(key); d && d->is_string() && !d->as_string().empty()) {
+            const std::string& raw = d->as_string();
+            if (raw.size() >= 5 && to_lower(std::string_view(raw).substr(0, 5)) == "data:") {
+                att = parse_data_url_media(raw, MediaKind::Video);
+            } else {
+                att.kind = MediaKind::Video;
+                att.media_type = block.at("media_type").as_string_or("video/mp4");
+                att.bytes = decode_base64(raw, kMaxVideoBytes);
+            }
+            parse_video_sampling_options(block, att);
+            return att;
+        }
+    }
+    throw std::invalid_argument(
+        "Video block requires base64 source or a data:video/...;base64,... video_url");
+}
+
+MediaAttachment parse_responses_image_block(const Json& block) {
     if (const Json* url_val = block.find("image_url")) {
         if (url_val->is_string()) {
-            return parse_data_url_image(url_val->as_string());
+            return parse_data_url_media(url_val->as_string(), MediaKind::Image);
         }
         if (url_val->is_object()) {
-            return parse_data_url_image(url_val->at("url").as_string());
+            return parse_data_url_media(url_val->at("url").as_string(), MediaKind::Image);
         }
     }
     if (const Json* src = block.find("source"); src && src->is_object()) {
-        return parse_anthropic_image_block(block);
+        return parse_source_media_block(block, MediaKind::Image);
     }
     if (const Json* b64 = block.find("image_base64"); b64 && b64->is_string() && !b64->as_string().empty()) {
-        ImageAttachment att;
+        MediaAttachment att;
+        att.kind = MediaKind::Image;
         att.media_type = block.at("media_type").as_string();
-        att.bytes = decode_base64(b64->as_string());
+        att.bytes = decode_base64(b64->as_string(), kMaxImageBytes);
         return att;
     }
     throw std::invalid_argument("Responses image block requires a data:image/...;base64,... image_url");
+}
+
+bool is_video_input_file(const Json& item) {
+    const Json* fd = item.find("file_data");
+    if (!fd || !fd->is_string()) return false;
+    const std::string prefix = to_lower(trim(fd->as_string()).substr(0, 11));
+    return prefix == "data:video/";
 }
 
 std::string extract_text_blocks(const Json& content) {
@@ -124,7 +208,7 @@ std::string extract_text_blocks(const Json& content) {
 
 std::string extract_anthropic_blocks(const Json& content,
                                      std::string& sentinel_prefix,
-                                     std::vector<ImageAttachment>& images) {
+                                     std::vector<MediaAttachment>& media) {
     if (content.is_string()) return content.as_string();
     if (!content.is_array()) return {};
     std::string out;
@@ -134,7 +218,10 @@ std::string extract_anthropic_blocks(const Json& content,
         if (type == "text" || type.empty()) {
             out.append(item.at("text").as_string());
         } else if (type == "image") {
-            out.append(append_image_attachment(parse_anthropic_image_block(item), sentinel_prefix, images));
+            out.append(append_media_attachment(
+                parse_source_media_block(item, MediaKind::Image), sentinel_prefix, media));
+        } else if (type == "video" || type == "video_url" || type == "input_video") {
+            out.append(append_media_attachment(parse_video_block(item), sentinel_prefix, media));
         }
     }
     return out;
@@ -190,7 +277,7 @@ std::string extract_responses_text(const Json& content) {
 
 std::string extract_responses_blocks(const Json& content,
                                      std::string& sentinel_prefix,
-                                     std::vector<ImageAttachment>& images) {
+                                     std::vector<MediaAttachment>& media) {
     if (content.is_string()) return content.as_string();
     if (!content.is_array()) return {};
     std::string out;
@@ -201,7 +288,10 @@ std::string extract_responses_blocks(const Json& content,
             type == "summary_text" || type == "reasoning_text" || type.empty()) {
             out.append(item.at("text").as_string());
         } else if (type == "input_image" || type == "image_url" || type == "image") {
-            out.append(append_image_attachment(parse_responses_image_block(item), sentinel_prefix, images));
+            out.append(append_media_attachment(parse_responses_image_block(item), sentinel_prefix, media));
+        } else if (type == "input_video" || type == "video_url" || type == "video" ||
+                   (type == "input_file" && is_video_input_file(item))) {
+            out.append(append_media_attachment(parse_video_block(item), sentinel_prefix, media));
         }
     }
     return out;
@@ -406,7 +496,7 @@ size_t partial_suffix_len(std::string_view buf, std::string_view marker) {
 
 }  // namespace
 
-std::vector<uint8_t> decode_base64(std::string_view encoded) {
+std::vector<uint8_t> decode_base64(std::string_view encoded, size_t max_bytes) {
     std::vector<uint8_t> out;
     out.reserve((encoded.size() / 4) * 3);
     uint32_t acc = 0;
@@ -423,28 +513,30 @@ std::vector<uint8_t> decode_base64(std::string_view encoded) {
         }
         const int v = base64_value(c);
         if (v < 0) {
-            throw std::invalid_argument("Invalid base64 character in image data");
+            throw std::invalid_argument("Invalid base64 character in media data");
         }
         acc = (acc << 6) | static_cast<uint32_t>(v);
         bits += 6;
         if (bits >= 8) {
             bits -= 8;
             out.push_back(static_cast<uint8_t>((acc >> bits) & 0xFFu));
-            if (out.size() > kMaxImageBytes) {
-                throw std::invalid_argument("Decoded image exceeds 24 MiB limit");
+            if (out.size() > max_bytes) {
+                throw std::invalid_argument("Decoded media payload exceeds size limit");
             }
         }
     }
     if (bits == 6 || out.empty()) {
-        throw std::invalid_argument("Invalid or empty base64 image payload");
+        throw std::invalid_argument("Invalid or empty base64 media payload");
     }
     return out;
 }
 
-ImageAttachment parse_data_url_image(std::string_view url) {
+MediaAttachment parse_data_url_media(std::string_view url, MediaKind expected_kind) {
     const std::string trimmed = trim(url);
     if (trimmed.size() < 5 || to_lower(std::string_view(trimmed).substr(0, 5)) != "data:") {
-        throw std::invalid_argument("Only base64 and data:image/... URLs are supported for image inputs");
+        throw std::invalid_argument(expected_kind == MediaKind::Video
+                                        ? "Only base64 and data:video/... URLs are supported for video inputs"
+                                        : "Only base64 and data:image/... URLs are supported for image inputs");
     }
     const size_t comma = trimmed.find(',');
     if (comma == std::string::npos) {
@@ -453,15 +545,21 @@ ImageAttachment parse_data_url_image(std::string_view url) {
     const std::string meta = to_lower(std::string_view(trimmed).substr(5, comma - 5));
     const size_t b64_pos = meta.find(";base64");
     if (b64_pos == std::string::npos) {
-        throw std::invalid_argument("Image data URL must use ;base64 encoding");
+        throw std::invalid_argument("Media data URL must use ;base64 encoding");
     }
-    ImageAttachment att;
+    MediaAttachment att;
+    att.kind = expected_kind;
     att.media_type = meta.substr(0, b64_pos);
-    att.bytes = decode_base64(std::string_view(trimmed).substr(comma + 1));
+    const size_t limit = (expected_kind == MediaKind::Video) ? kMaxVideoBytes : kMaxImageBytes;
+    att.bytes = decode_base64(std::string_view(trimmed).substr(comma + 1), limit);
     return att;
 }
 
-std::string strip_image_sentinels(std::string_view text, std::string_view sentinel_prefix) {
+MediaAttachment parse_data_url_image(std::string_view url) {
+    return parse_data_url_media(url, MediaKind::Image);
+}
+
+std::string strip_media_sentinels(std::string_view text, std::string_view sentinel_prefix) {
     if (sentinel_prefix.empty()) return std::string(text);
     std::string out;
     out.reserve(text.size());
@@ -700,7 +798,7 @@ RenderedPrompt render_anthropic_to_qwen4(const Json& req,
                         if (const Json* c = block.find("content")) {
                             result_text = c->is_string()
                                               ? c->as_string()
-                                              : extract_anthropic_blocks(*c, out.image_sentinel_prefix, out.images);
+                                              : extract_anthropic_blocks(*c, out.media_sentinel_prefix, out.media);
                             if (result_text.empty() && !c->is_null()) result_text = c->dump();
                         }
                         if (block.at("is_error").as_bool(false)) {
@@ -710,8 +808,13 @@ RenderedPrompt render_anthropic_to_qwen4(const Json& req,
                     } else if (btype == "text") {
                         user_text.append(block.at("text").as_string());
                     } else if (btype == "image") {
-                        user_text.append(append_image_attachment(
-                            parse_anthropic_image_block(block), out.image_sentinel_prefix, out.images));
+                        user_text.append(append_media_attachment(
+                            parse_source_media_block(block, MediaKind::Image),
+                            out.media_sentinel_prefix,
+                            out.media));
+                    } else if (btype == "video" || btype == "video_url" || btype == "input_video") {
+                        user_text.append(append_media_attachment(
+                            parse_video_block(block), out.media_sentinel_prefix, out.media));
                     }
                 }
                 if (!tool_responses.empty()) {
@@ -1009,7 +1112,7 @@ RenderedPrompt render_responses_to_qwen4(const Json& req,
             if ((type.empty() || type == "message") && role == "user") {
                 flush_assistant();
                 std::string text = trim(extract_responses_blocks(
-                    item.at("content"), out.image_sentinel_prefix, out.images));
+                    item.at("content"), out.media_sentinel_prefix, out.media));
                 if (!pending_tool_outputs.empty()) {
                     prompt.append("<|im_start|>user");
                     for (const auto& tr : pending_tool_outputs) {
@@ -1081,7 +1184,7 @@ RenderedPrompt render_responses_to_qwen4(const Json& req,
                     if (out_val->is_string()) {
                         result_text = out_val->as_string();
                     } else if (out_val->is_array()) {
-                        result_text = extract_responses_blocks(*out_val, out.image_sentinel_prefix, out.images);
+                        result_text = extract_responses_blocks(*out_val, out.media_sentinel_prefix, out.media);
                     }
                     if (result_text.empty() && !out_val->is_null()) result_text = out_val->dump();
                 }

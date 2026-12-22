@@ -455,7 +455,7 @@ bool HttpServer::read_http_request(SocketHandle fd, HttpRequest& req, std::strin
     std::string raw;
     char buf[8192];
     size_t hdr_end = std::string::npos;
-    constexpr size_t kMaxRequestBytes = 64 * 1024 * 1024;
+    constexpr size_t kMaxRequestBytes = 192 * 1024 * 1024;
 
     while (hdr_end == std::string::npos) {
         ptrdiff_t n = do_recv(buf, sizeof(buf));
@@ -848,6 +848,7 @@ void HttpServer::handle_health(SocketHandle fd) {
     res["model"] = engine_->model_alias();
     res["parallel_slots"] = st.parallel_slots;
     res["vision"] = st.vision_enabled;
+    res["video"] = st.video_enabled;
     res["runtime"] = "cpp20-zero-python";
     res["uptime_s"] = now_unix() - started_at_;
     send_json(fd, 200, res);
@@ -870,6 +871,7 @@ void HttpServer::handle_status(SocketHandle fd, const HttpRequest& req) {
     res["thinking_mode"] = std::string(to_string(config_.thinking_mode));
     res["parallel_slots"] = st.parallel_slots;
     res["vision"] = st.vision_enabled;
+    res["video"] = st.video_enabled;
     res["inflight_requests"] = st.inflight_requests;
     res["total_requests"] = st.total_requests;
     res["total_prompt_tokens"] = st.total_prompt_tokens;
@@ -920,9 +922,12 @@ void HttpServer::handle_count_tokens(SocketHandle fd, const HttpRequest& req) {
         RenderedPrompt rendered =
             render_anthropic_to_qwen4(body, config_.default_reasoning_effort, config_.thinking_mode);
         Json resp = Json::object();
-        const std::string text_only = strip_image_sentinels(rendered.text, rendered.image_sentinel_prefix);
-        const int64_t image_tok_estimate = static_cast<int64_t>(rendered.images.size()) * 256;
-        resp["input_tokens"] = engine_->count_tokens(text_only) + image_tok_estimate;
+        const std::string text_only = strip_media_sentinels(rendered.text, rendered.media_sentinel_prefix);
+        int64_t media_tok_estimate = 0;
+        for (const auto& m : rendered.media) {
+            media_tok_estimate += (m.kind == MediaKind::Video) ? 2048 : 256;
+        }
+        resp["input_tokens"] = engine_->count_tokens(text_only) + media_tok_estimate;
         send_json(fd, 200, resp);
     } catch (const std::exception& exc) {
         send_anthropic_error(fd, 400, "invalid_request_error", exc.what());
@@ -955,8 +960,8 @@ void HttpServer::handle_messages(SocketHandle fd, const HttpRequest& req) {
 
     GenerationRequest gen_req;
     gen_req.prompt = rendered.text;
-    gen_req.images = std::move(rendered.images);
-    gen_req.image_sentinel_prefix = rendered.image_sentinel_prefix;
+    gen_req.media = std::move(rendered.media);
+    gen_req.media_sentinel_prefix = rendered.media_sentinel_prefix;
     gen_req.max_new_tokens = rendered.max_tokens;
     gen_req.temperature = rendered.temperature;
     gen_req.top_p = rendered.top_p;
@@ -1310,8 +1315,8 @@ void HttpServer::handle_responses(SocketHandle fd, const HttpRequest& req) {
 
     GenerationRequest gen_req;
     gen_req.prompt = rendered.text;
-    gen_req.images = std::move(rendered.images);
-    gen_req.image_sentinel_prefix = rendered.image_sentinel_prefix;
+    gen_req.media = std::move(rendered.media);
+    gen_req.media_sentinel_prefix = rendered.media_sentinel_prefix;
     gen_req.max_new_tokens = rendered.max_tokens;
     gen_req.temperature = rendered.temperature;
     gen_req.top_p = rendered.top_p;

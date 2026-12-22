@@ -123,10 +123,58 @@ bool write_binary_file(const std::filesystem::path& path, const std::vector<uint
     }
     fh.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     if (!fh.good()) {
-        if (error) *error = "Failed writing temp image bytes: " + path.string();
+        if (error) *error = "Failed writing temp media bytes: " + path.string();
         return false;
     }
     return true;
+}
+
+bool read_binary_file(const std::filesystem::path& path, std::vector<uint8_t>& out, size_t max_bytes) {
+    std::error_code ec;
+    auto sz = std::filesystem::file_size(path, ec);
+    if (ec || sz == 0 || sz > max_bytes) return false;
+    std::ifstream fh(path, std::ios::binary);
+    if (!fh.is_open()) return false;
+    out.resize(static_cast<size_t>(sz));
+    fh.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(sz));
+    return fh.gcount() == static_cast<std::streamsize>(sz);
+}
+
+std::string video_extension(std::string_view media_type) {
+    if (media_type.find("webm") != std::string_view::npos) return ".webm";
+    if (media_type.find("matroska") != std::string_view::npos || media_type.find("mkv") != std::string_view::npos) {
+        return ".mkv";
+    }
+    if (media_type.find("quicktime") != std::string_view::npos || media_type.find("mov") != std::string_view::npos) {
+        return ".mov";
+    }
+    return ".mp4";
+}
+
+std::string media_cache_key(const MediaAttachment& att) {
+    char hdr[96];
+    std::snprintf(hdr, sizeof(hdr), "%d|%.4f|%d|%d|",
+                  att.kind == MediaKind::Video ? 1 : 0, att.fps, att.max_frames, att.max_tokens);
+    std::string payload(hdr);
+    payload.append(reinterpret_cast<const char*>(att.bytes.data()), att.bytes.size());
+    return sha256_hex(payload);
+}
+
+bool parse_csv_doubles(std::string_view csv, std::vector<double>& out) {
+    out.clear();
+    size_t pos = 0;
+    while (pos <= csv.size()) {
+        size_t comma = csv.find(',', pos);
+        std::string part(comma == std::string_view::npos ? csv.substr(pos) : csv.substr(pos, comma - pos));
+        if (part.empty()) return false;
+        char* endp = nullptr;
+        double v = std::strtod(part.c_str(), &endp);
+        if (endp == part.c_str() || *endp != '\0') return false;
+        out.push_back(v);
+        if (comma == std::string_view::npos) break;
+        pos = comma + 1;
+    }
+    return !out.empty();
 }
 
 bool concat_binary_files(const std::vector<std::filesystem::path>& inputs,
@@ -178,6 +226,7 @@ BasaltEngine::~BasaltEngine() {
 
 void BasaltEngine::reconfigure(EngineLaunchOptions options, HardwarePreset preset) {
     stop();
+    clear_media_cache();
     std::lock_guard<std::mutex> lk(state_mu_);
     options_ = std::move(options);
     preset_ = std::move(preset);
@@ -206,6 +255,7 @@ HardwarePreset BasaltEngine::preset() const {
 
 bool BasaltEngine::start(std::string* error) {
     EngineLaunchOptions opts_snap;
+    clear_media_cache();
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         opts_snap = options_;
@@ -214,6 +264,7 @@ bool BasaltEngine::start(std::string* error) {
         local_tokenizer_ready_ = false;
         vision_start_id_ = -1;
         image_pad_id_ = -1;
+        video_pad_id_ = -1;
         vision_end_id_ = -1;
         engine_commit_.clear();
         eos_ids_.clear();
@@ -226,6 +277,7 @@ bool BasaltEngine::start(std::string* error) {
         bool tok_ok = false;
         int32_t vis_start = -1;
         int32_t img_pad = -1;
+        int32_t vid_pad = -1;
         int32_t vis_end = -1;
         {
             std::lock_guard<std::mutex> tlk(tok_mu_);
@@ -236,6 +288,7 @@ bool BasaltEngine::start(std::string* error) {
             }
             vis_start = decoder_.find_token_id("<|vision_start|>");
             img_pad = decoder_.find_token_id("<|image_pad|>");
+            vid_pad = decoder_.find_token_id("<|video_pad|>");
             vis_end = decoder_.find_token_id("<|vision_end|>");
             if (pack.sections.contains("tokenizer/vocab.json") &&
                 pack.sections.contains("tokenizer/merges.txt") &&
@@ -257,6 +310,7 @@ bool BasaltEngine::start(std::string* error) {
         local_tokenizer_ready_ = tok_ok;
         vision_start_id_ = vis_start;
         image_pad_id_ = img_pad;
+        video_pad_id_ = vid_pad;
         vision_end_id_ = vis_end;
     } catch (const std::exception& exc) {
         if (error) *error = exc.what();
@@ -692,13 +746,36 @@ void BasaltEngine::handle_stdout_line(const std::string& line) {
         auto parts = split_ws(line);
         std::lock_guard<std::mutex> lk(enc_rpc_mu_);
         if (enc_rpc_waiting_ && !enc_rpc_done_) {
-            int64_t n_toks = parts.size() >= 3 ? std::strtoll(parts[2].c_str(), nullptr, 10) : 0;
-            if (n_toks <= 0) {
+            EncodedMediaMeta meta;
+            bool ok = false;
+            if (enc_rpc_is_video_) {
+                if (parts.size() >= 7) {
+                    const int64_t groups = std::strtoll(parts[2].c_str(), nullptr, 10);
+                    const int64_t nx = std::strtoll(parts[3].c_str(), nullptr, 10);
+                    const int64_t ny = std::strtoll(parts[4].c_str(), nullptr, 10);
+                    meta.is_video = true;
+                    meta.groups = groups;
+                    meta.tokens_per_group = nx * ny;
+                    if (groups >= 1 && nx >= 1 && ny >= 1 && parse_csv_doubles(parts[6], meta.times) &&
+                        meta.times.size() == static_cast<size_t>(groups)) {
+                        ok = true;
+                    }
+                }
+            } else if (parts.size() >= 3) {
+                const int64_t n_toks = std::strtoll(parts[2].c_str(), nullptr, 10);
+                if (n_toks >= 1) {
+                    meta.is_video = false;
+                    meta.groups = 1;
+                    meta.tokens_per_group = n_toks;
+                    ok = true;
+                }
+            }
+            if (!ok) {
                 enc_rpc_error_ = "Invalid ENC OK response: " + line;
                 enc_rpc_done_ = true;
             } else {
-                enc_rpc_tokens_.push_back(n_toks);
-                if (enc_rpc_tokens_.size() >= enc_rpc_expected_) {
+                enc_rpc_metas_.push_back(std::move(meta));
+                if (enc_rpc_metas_.size() >= enc_rpc_expected_) {
                     enc_rpc_done_ = true;
                 }
             }
@@ -907,9 +984,53 @@ void BasaltEngine::handle_stdout_line(const std::string& line) {
     }
 }
 
+bool BasaltEngine::lookup_media_cache(const std::string& key,
+                                      const std::filesystem::path& emb_path,
+                                      EncodedMediaMeta& out_meta) {
+    std::vector<uint8_t> bytes;
+    {
+        std::lock_guard<std::mutex> lk(media_cache_mu_);
+        auto it = media_cache_.find(key);
+        if (it == media_cache_.end()) return false;
+        out_meta = it->second.meta;
+        bytes = it->second.emb_bytes;
+    }
+    return write_binary_file(emb_path, bytes, nullptr);
+}
+
+void BasaltEngine::store_media_cache(const std::string& key,
+                                     const std::filesystem::path& emb_path,
+                                     const EncodedMediaMeta& meta) {
+    constexpr size_t kMaxSingleCacheBytes = 32 * 1024 * 1024;
+    constexpr size_t kMaxTotalCacheBytes = 64 * 1024 * 1024;
+    std::vector<uint8_t> bytes;
+    if (!read_binary_file(emb_path, bytes, kMaxSingleCacheBytes)) return;
+    std::lock_guard<std::mutex> lk(media_cache_mu_);
+    if (media_cache_.contains(key)) return;
+    while (!media_cache_order_.empty() && media_cache_bytes_ + bytes.size() > kMaxTotalCacheBytes) {
+        const std::string& oldest = media_cache_order_.front();
+        auto it = media_cache_.find(oldest);
+        if (it != media_cache_.end()) {
+            media_cache_bytes_ -= it->second.emb_bytes.size();
+            media_cache_.erase(it);
+        }
+        media_cache_order_.pop_front();
+    }
+    media_cache_bytes_ += bytes.size();
+    media_cache_.emplace(key, MediaCacheEntry{meta, std::move(bytes)});
+    media_cache_order_.push_back(key);
+}
+
+void BasaltEngine::clear_media_cache() {
+    std::lock_guard<std::mutex> lk(media_cache_mu_);
+    media_cache_.clear();
+    media_cache_order_.clear();
+    media_cache_bytes_ = 0;
+}
+
 bool BasaltEngine::encode_images_rpc(const std::vector<std::filesystem::path>& img_paths,
                                      const std::vector<std::filesystem::path>& emb_paths,
-                                     std::vector<int64_t>& out_token_counts,
+                                     std::vector<EncodedMediaMeta>& out_metas,
                                      std::string* error) {
     if (img_paths.empty() || img_paths.size() != emb_paths.size()) {
         if (error) *error = "Invalid image/embedding path list for ENC";
@@ -927,9 +1048,10 @@ bool BasaltEngine::encode_images_rpc(const std::vector<std::filesystem::path>& i
     std::unique_lock<std::mutex> elk(enc_rpc_mu_);
     enc_rpc_cv_.wait(elk, [&] { return !enc_rpc_waiting_; });
     enc_rpc_waiting_ = true;
+    enc_rpc_is_video_ = false;
     enc_rpc_expected_ = img_paths.size();
     enc_rpc_done_ = false;
-    enc_rpc_tokens_.clear();
+    enc_rpc_metas_.clear();
     enc_rpc_error_.clear();
 
     if (!write_line(wire)) {
@@ -941,7 +1063,7 @@ bool BasaltEngine::encode_images_rpc(const std::vector<std::filesystem::path>& i
 
     bool woke = enc_rpc_cv_.wait_for(elk, std::chrono::seconds(180), [&] { return enc_rpc_done_; });
     std::string err = enc_rpc_error_;
-    out_token_counts = std::move(enc_rpc_tokens_);
+    out_metas = std::move(enc_rpc_metas_);
     enc_rpc_waiting_ = false;
     enc_rpc_cv_.notify_one();
     elk.unlock();
@@ -950,10 +1072,62 @@ bool BasaltEngine::encode_images_rpc(const std::vector<std::filesystem::path>& i
         if (error) *error = "Timed out waiting for basalt vision encoder (ENC)";
         return false;
     }
-    if (!err.empty() || out_token_counts.size() != img_paths.size()) {
+    if (!err.empty() || out_metas.size() != img_paths.size()) {
         if (error) *error = err.empty() ? "Vision encoder returned incomplete token counts" : err;
         return false;
     }
+    return true;
+}
+
+bool BasaltEngine::encode_video_rpc(const std::filesystem::path& video_path,
+                                    const std::filesystem::path& emb_path,
+                                    const MediaAttachment& spec,
+                                    EncodedMediaMeta& out_meta,
+                                    std::string* error) {
+    std::ostringstream cmd;
+    cmd << "ENCV " << video_path.string() << ' ' << emb_path.string();
+    if (spec.fps > 0.0) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.4f", spec.fps);
+        cmd << " fps=" << buf;
+    }
+    if (spec.max_frames > 0) cmd << " max_frames=" << spec.max_frames;
+    if (spec.max_tokens > 0) cmd << " max_tokens=" << spec.max_tokens;
+    cmd << '\n';
+    const std::string wire = cmd.str();
+
+    std::unique_lock<std::mutex> elk(enc_rpc_mu_);
+    enc_rpc_cv_.wait(elk, [&] { return !enc_rpc_waiting_; });
+    enc_rpc_waiting_ = true;
+    enc_rpc_is_video_ = true;
+    enc_rpc_expected_ = 1;
+    enc_rpc_done_ = false;
+    enc_rpc_metas_.clear();
+    enc_rpc_error_.clear();
+
+    if (!write_line(wire)) {
+        enc_rpc_waiting_ = false;
+        enc_rpc_cv_.notify_one();
+        if (error) *error = "Failed writing ENCV command to basalt engine pipe";
+        return false;
+    }
+
+    bool woke = enc_rpc_cv_.wait_for(elk, std::chrono::seconds(300), [&] { return enc_rpc_done_; });
+    std::string err = enc_rpc_error_;
+    std::vector<EncodedMediaMeta> metas = std::move(enc_rpc_metas_);
+    enc_rpc_waiting_ = false;
+    enc_rpc_cv_.notify_one();
+    elk.unlock();
+
+    if (!woke) {
+        if (error) *error = "Timed out waiting for basalt video encoder (ENCV)";
+        return false;
+    }
+    if (!err.empty() || metas.size() != 1) {
+        if (error) *error = err.empty() ? "Video encoder returned incomplete metadata" : err;
+        return false;
+    }
+    out_meta = std::move(metas[0]);
     return true;
 }
 
@@ -1038,6 +1212,7 @@ GenerationResult BasaltEngine::generate(
     bool local_tok_ready = false;
     int32_t vis_start_id = -1;
     int32_t img_pad_id = -1;
+    int32_t vid_pad_id = -1;
     int32_t vis_end_id = -1;
     int64_t ctx_limit = 0;
     {
@@ -1047,6 +1222,7 @@ GenerationResult BasaltEngine::generate(
         local_tok_ready = local_tokenizer_ready_;
         vis_start_id = vision_start_id_;
         img_pad_id = image_pad_id_;
+        vid_pad_id = video_pad_id_;
         vis_end_id = vision_end_id_;
         ctx_limit = max_context_;
     }
@@ -1056,7 +1232,7 @@ GenerationResult BasaltEngine::generate(
     std::string wire_payload;
     int64_t local_prompt_tokens = -1;
 
-    if (!req.images.empty()) {
+    if (!req.media.empty()) {
         if (!has_vision_pack || img_pad_id < 0) {
             release_batch_slot();
             err_res.error = "Model pack does not support vision (missing vision/mmproj or <|image_pad|> token)";
@@ -1064,45 +1240,53 @@ GenerationResult BasaltEngine::generate(
         }
         if (!local_tok_ready) {
             release_batch_slot();
-            err_res.error = "Vision requests require pack tokenizer/merges.txt for local BPE tokenization";
+            err_res.error = "Multimodal requests require pack tokenizer/merges.txt for local BPE tokenization";
             return err_res;
         }
-        if (req.image_sentinel_prefix.empty()) {
+        if (req.media_sentinel_prefix.empty()) {
             release_batch_slot();
-            err_res.error = "Vision request is missing image sentinel prefix";
+            err_res.error = "Multimodal request is missing media sentinel prefix";
             return err_res;
         }
 
         std::vector<std::string_view> text_chunks;
-        std::vector<size_t> img_order;
+        std::vector<size_t> media_order;
         size_t pos = 0;
         while (pos <= req.prompt.size()) {
-            size_t hit = req.prompt.find(req.image_sentinel_prefix, pos);
+            size_t hit = req.prompt.find(req.media_sentinel_prefix, pos);
             if (hit == std::string::npos) {
                 text_chunks.emplace_back(std::string_view(req.prompt).substr(pos));
                 break;
             }
             text_chunks.emplace_back(std::string_view(req.prompt).substr(pos, hit - pos));
-            size_t idx_start = hit + req.image_sentinel_prefix.size();
+            size_t idx_start = hit + req.media_sentinel_prefix.size();
             size_t idx_end = req.prompt.find('\x1e', idx_start);
             if (idx_end == std::string::npos) {
                 release_batch_slot();
-                err_res.error = "Malformed image placeholder in rendered prompt";
+                err_res.error = "Malformed media placeholder in rendered prompt";
                 return err_res;
             }
-            size_t img_idx = std::strtoull(req.prompt.substr(idx_start, idx_end - idx_start).c_str(), nullptr, 10);
-            if (img_idx >= req.images.size()) {
+            size_t media_idx = std::strtoull(req.prompt.substr(idx_start, idx_end - idx_start).c_str(), nullptr, 10);
+            if (media_idx >= req.media.size()) {
                 release_batch_slot();
-                err_res.error = "Image placeholder index out of range";
+                err_res.error = "Media placeholder index out of range";
                 return err_res;
             }
-            img_order.push_back(img_idx);
+            media_order.push_back(media_idx);
             pos = idx_end + 1;
         }
-        if (img_order.empty()) {
+        if (media_order.empty()) {
             release_batch_slot();
-            err_res.error = "No image placeholders found for attached images";
+            err_res.error = "No media placeholders found for attached media";
             return err_res;
+        }
+
+        for (size_t idx : media_order) {
+            if (req.media[idx].kind == MediaKind::Video && vid_pad_id < 0) {
+                release_batch_slot();
+                err_res.error = "Model pack does not support video (missing <|video_pad|> token)";
+                return err_res;
+            }
         }
 
         std::string tmp_err;
@@ -1113,33 +1297,75 @@ GenerationResult BasaltEngine::generate(
             return err_res;
         }
 
-        std::vector<std::filesystem::path> img_paths;
-        std::vector<std::filesystem::path> emb_paths;
-        img_paths.reserve(img_order.size());
-        emb_paths.reserve(img_order.size());
-        for (size_t k = 0; k < img_order.size(); ++k) {
-            auto ip = vis_tmp_guard.dir / ("img_" + std::to_string(k) + ".bin");
-            auto ep = vis_tmp_guard.dir / ("emb_" + std::to_string(k) + ".bin");
-            if (!write_binary_file(ip, req.images[img_order[k]].bytes, &tmp_err)) {
+        std::vector<std::filesystem::path> emb_paths(media_order.size());
+        std::vector<EncodedMediaMeta> media_metas(media_order.size());
+        std::vector<std::string> cache_keys(media_order.size());
+
+        std::vector<size_t> uncached_img_slots;
+        std::vector<std::filesystem::path> uncached_img_paths;
+        std::vector<std::filesystem::path> uncached_img_embs;
+        std::vector<size_t> uncached_vid_slots;
+
+        for (size_t k = 0; k < media_order.size(); ++k) {
+            const auto& att = req.media[media_order[k]];
+            emb_paths[k] = vis_tmp_guard.dir / ("emb_" + std::to_string(k) + ".bin");
+            cache_keys[k] = media_cache_key(att);
+            if (lookup_media_cache(cache_keys[k], emb_paths[k], media_metas[k])) {
+                continue;
+            }
+            if (att.kind == MediaKind::Image) {
+                auto ip = vis_tmp_guard.dir / ("img_" + std::to_string(k) + ".bin");
+                if (!write_binary_file(ip, att.bytes, &tmp_err)) {
+                    release_batch_slot();
+                    err_res.error = tmp_err;
+                    return err_res;
+                }
+                uncached_img_slots.push_back(k);
+                uncached_img_paths.push_back(std::move(ip));
+                uncached_img_embs.push_back(emb_paths[k]);
+            } else {
+                uncached_vid_slots.push_back(k);
+            }
+        }
+
+        if (!uncached_img_slots.empty()) {
+            std::vector<EncodedMediaMeta> img_metas;
+            std::string enc_err;
+            const bool enc_ok = encode_images_rpc(uncached_img_paths, uncached_img_embs, img_metas, &enc_err);
+            for (const auto& ip : uncached_img_paths) {
+                std::error_code ec;
+                std::filesystem::remove(ip, ec);
+            }
+            if (!enc_ok) {
+                release_batch_slot();
+                err_res.error = "Vision encoding failed: " + enc_err;
+                return err_res;
+            }
+            for (size_t j = 0; j < uncached_img_slots.size(); ++j) {
+                const size_t k = uncached_img_slots[j];
+                media_metas[k] = std::move(img_metas[j]);
+                store_media_cache(cache_keys[k], emb_paths[k], media_metas[k]);
+            }
+        }
+
+        for (size_t k : uncached_vid_slots) {
+            const auto& att = req.media[media_order[k]];
+            auto vp = vis_tmp_guard.dir / ("vid_" + std::to_string(k) + video_extension(att.media_type));
+            if (!write_binary_file(vp, att.bytes, &tmp_err)) {
                 release_batch_slot();
                 err_res.error = tmp_err;
                 return err_res;
             }
-            img_paths.push_back(std::move(ip));
-            emb_paths.push_back(std::move(ep));
-        }
-
-        std::vector<int64_t> img_tok_counts;
-        std::string enc_err;
-        const bool enc_ok = encode_images_rpc(img_paths, emb_paths, img_tok_counts, &enc_err);
-        for (const auto& ip : img_paths) {
+            std::string enc_err;
+            const bool enc_ok = encode_video_rpc(vp, emb_paths[k], att, media_metas[k], &enc_err);
             std::error_code ec;
-            std::filesystem::remove(ip, ec);
-        }
-        if (!enc_ok) {
-            release_batch_slot();
-            err_res.error = "Vision encoding failed: " + enc_err;
-            return err_res;
+            std::filesystem::remove(vp, ec);
+            if (!enc_ok) {
+                release_batch_slot();
+                err_res.error = "Video encoding failed: " + enc_err;
+                return err_res;
+            }
+            store_media_cache(cache_keys[k], emb_paths[k], media_metas[k]);
         }
 
         std::filesystem::path combined_emb = emb_paths[0];
@@ -1170,10 +1396,30 @@ GenerationResult BasaltEngine::generate(
                     }
                     tids.insert(tids.end(), part.begin(), part.end());
                 }
-                if (c < img_tok_counts.size()) {
-                    if (vis_start_id >= 0) tids.push_back(vis_start_id);
-                    tids.insert(tids.end(), static_cast<size_t>(img_tok_counts[c]), img_pad_id);
-                    if (vis_end_id >= 0) tids.push_back(vis_end_id);
+                if (c < media_metas.size()) {
+                    const auto& meta = media_metas[c];
+                    if (!meta.is_video) {
+                        if (vis_start_id >= 0) tids.push_back(vis_start_id);
+                        tids.insert(tids.end(), static_cast<size_t>(meta.tokens_per_group), img_pad_id);
+                        if (vis_end_id >= 0) tids.push_back(vis_end_id);
+                    } else {
+                        for (int64_t g = 0; g < meta.groups; ++g) {
+                            char tbuf[32];
+                            const double tsec =
+                                static_cast<size_t>(g) < meta.times.size() ? meta.times[static_cast<size_t>(g)] : 0.0;
+                            std::snprintf(tbuf, sizeof(tbuf), "<%.1f seconds>", tsec);
+                            std::vector<int32_t> ts_ids;
+                            if (!local_tokenizer_.encode(tbuf, false, {}, ts_ids, terr)) {
+                                release_batch_slot();
+                                err_res.error = "Local BPE timestamp tokenization failed: " + terr;
+                                return err_res;
+                            }
+                            tids.insert(tids.end(), ts_ids.begin(), ts_ids.end());
+                            if (vis_start_id >= 0) tids.push_back(vis_start_id);
+                            tids.insert(tids.end(), static_cast<size_t>(meta.tokens_per_group), vid_pad_id);
+                            if (vis_end_id >= 0) tids.push_back(vis_end_id);
+                        }
+                    }
                 }
             }
         }
@@ -1190,7 +1436,7 @@ GenerationResult BasaltEngine::generate(
             if (room < 1) {
                 release_batch_slot();
                 err_res.error = "Prompt (" + std::to_string(local_prompt_tokens) +
-                                " tokens including images) exceeds context (" + std::to_string(ctx_limit) + ")";
+                                " tokens including media) exceeds context (" + std::to_string(ctx_limit) + ")";
                 return err_res;
             }
             if (req.clip_max_new) {
@@ -1491,6 +1737,7 @@ EngineStats BasaltEngine::stats() const {
     s.engine_commit = engine_commit_;
     s.parallel_slots = options_.parallel_slots;
     s.vision_enabled = pack_has_vision_ && image_pad_id_ >= 0 && local_tokenizer_ready_;
+    s.video_enabled = pack_has_vision_ && video_pad_id_ >= 0 && local_tokenizer_ready_;
     return s;
 }
 

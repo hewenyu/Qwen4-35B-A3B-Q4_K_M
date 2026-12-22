@@ -23,15 +23,26 @@ struct ToolSchema {
     bool is_custom = false;
 };
 
-struct ImageAttachment {
+enum class MediaKind {
+    Image,
+    Video,
+};
+
+struct MediaAttachment {
+    MediaKind kind = MediaKind::Image;
     std::string media_type;
     std::vector<uint8_t> bytes;
+    double fps = 0.0;
+    int max_frames = 0;
+    int max_tokens = 0;
 };
+
+using ImageAttachment = MediaAttachment;
 
 struct RenderedPrompt {
     std::string text;
-    std::vector<ImageAttachment> images;
-    std::string image_sentinel_prefix;
+    std::vector<MediaAttachment> media;
+    std::string media_sentinel_prefix;
     bool thinking_enabled = false;
     std::string forced_prefix;
     std::vector<ToolSchema> tools;
@@ -44,9 +55,10 @@ struct RenderedPrompt {
     std::string session_affinity_key;
 };
 
-std::vector<uint8_t> decode_base64(std::string_view encoded);
-ImageAttachment parse_data_url_image(std::string_view url);
-std::string strip_image_sentinels(std::string_view text, std::string_view sentinel_prefix);
+std::vector<uint8_t> decode_base64(std::string_view encoded, size_t max_bytes = 24 * 1024 * 1024);
+MediaAttachment parse_data_url_media(std::string_view url, MediaKind expected_kind);
+MediaAttachment parse_data_url_image(std::string_view url);
+std::string strip_media_sentinels(std::string_view text, std::string_view sentinel_prefix);
 
 enum class ThinkingMode {
     Off,
