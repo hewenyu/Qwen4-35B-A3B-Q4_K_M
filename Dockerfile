@@ -17,6 +17,7 @@ ARG CUDA_DOT_VERSION
 ARG CUDA_REPO_URL
 ARG CUDA_ARCH=89
 ARG BASALT_MODELS=qwen4exp
+ARG BUILD_JOBS=2
 
 ENV DEBIAN_FRONTEND=noninteractive \
     NVARCH=x86_64 \
@@ -51,7 +52,7 @@ RUN cmake -S /src -B /src/build -G Ninja \
         -DQWEN4_BUILD_TESTS=OFF \
         -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCH}" \
         -DBASALT_MODELS="${BASALT_MODELS}" \
-    && cmake --build /src/build --target qwen4-gateway -j"$(nproc)" \
+    && cmake --build /src/build --target qwen4-gateway -j"${BUILD_JOBS}" \
     && mkdir -p /opt/basalt/bin \
     && cp /src/build/qwen4-gateway /opt/basalt/bin/qwen4-gateway \
     && cp /src/engine/LICENSE /opt/basalt/LICENSE \
