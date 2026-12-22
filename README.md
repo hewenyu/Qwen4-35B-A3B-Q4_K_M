@@ -9,7 +9,7 @@
 面向 **Google Colab NVIDIA L4 (`sm_89`, 24 GB)** 与 Ada GPU 的 **纯 C++20 / CUDA 全源码自包含、零 Python 运行时** `Qwen4-35B-A3B` 上游推理节点，可直接作为你上层调度网关的 Anthropic 上游后端：
 
 - **全栈纯 C++20 / CUDA（零 Python、零外部三方库）**：仓库包含底层 C++/CUDA 引擎源码（`engine/`，`Basalt-Ada` `sm_89` + `qwen4exp` + `DFlash2`）与上层 C++20 服务端源码（`cpp/`，`qwen4-gateway`，Linux 仅链接系统库与 `pthread`，Windows 仅链接系统内置 `WinSock2`/`WinHTTP`/`BCrypt`/`Shell32`），通过系统管道直连 `basalt --serve`，内置 `BASALTMF` v2 校验器与原生 Qwen4 BPE 编解码器。
-- **双协议原生支持（Anthropic Messages + OpenAI Responses）+ 可控思考开关**：原生实现 `POST /v1/messages`（适配 Claude Code / `pi`）与 `POST /v1/responses`（适配 OpenAI Codex CLI，支持流式 SSE 生命周期、普通 `function_call` 与自由格式 `custom_tool_call`/`apply_patch`）、`POST /v1/messages/count_tokens`、`GET /v1/models`、`/health` 与 `/v1/status`。默认 `BASALT_THINKING_MODE=off`（可配置 `off|auto|on`），屏蔽客户端思考膨胀，直出代码与工具调用，专为高速执行层（Executor）设计。
+- **双协议原生支持（Anthropic Messages + OpenAI Responses）+ 满血多模态识图 + 可控思考开关**：原生实现 `POST /v1/messages`（适配 Claude Code / `pi`）与 `POST /v1/responses`（适配 OpenAI Codex CLI，支持流式 SSE、普通 `function_call` 与自由格式 `custom_tool_call`/`apply_patch`）、`POST /v1/messages/count_tokens`、`GET /v1/models`、`/health` 与 `/v1/status`。原生支持满血视觉识别（Anthropic `image` base64 与 Responses `input_image` `data:image/...;base64,...`，含 `tool_result`/`function_call_output` 读图），通过纯 C++20 管道直调引擎内置 GPU `ENC` + `GENI`/`BGENI`。默认 `BASALT_THINKING_MODE=off`（可配置 `off|auto|on`），专为高速执行层设计。
 - **单 API Key 鉴权 + Cloudflare Tunnel 常驻保活**：单实例只需配置一把上游 API Key（`x-api-key` / `Authorization: Bearer`，SHA-256 常量时间校验），配合 [scripts/colab-l4-service.sh](scripts/colab-l4-service.sh) 提供 Cloudflare Tunnel 公网透传与 12 秒快抢 / 60 秒保活 Watchdog。
 
 ---

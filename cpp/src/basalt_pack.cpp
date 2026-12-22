@@ -345,6 +345,15 @@ bool TokenDecoder::is_control_token(int32_t token_id) const {
     return token_types_[static_cast<size_t>(token_id)] == 3;
 }
 
+int32_t TokenDecoder::find_token_id(std::string_view token) const {
+    for (size_t i = 0; i < raw_tokens_.size(); ++i) {
+        if (raw_tokens_[i] == token) {
+            return static_cast<int32_t>(i);
+        }
+    }
+    return -1;
+}
+
 std::string TokenDecoder::StreamDecoder::push_token(int32_t token_id) {
     if (!vocab) return {};
     if (vocab->is_control_token(token_id)) {

@@ -23,8 +23,15 @@ struct ToolSchema {
     bool is_custom = false;
 };
 
+struct ImageAttachment {
+    std::string media_type;
+    std::vector<uint8_t> bytes;
+};
+
 struct RenderedPrompt {
     std::string text;
+    std::vector<ImageAttachment> images;
+    std::string image_sentinel_prefix;
     bool thinking_enabled = false;
     std::string forced_prefix;
     std::vector<ToolSchema> tools;
@@ -36,6 +43,10 @@ struct RenderedPrompt {
     std::optional<uint64_t> seed;
     std::string session_affinity_key;
 };
+
+std::vector<uint8_t> decode_base64(std::string_view encoded);
+ImageAttachment parse_data_url_image(std::string_view url);
+std::string strip_image_sentinels(std::string_view text, std::string_view sentinel_prefix);
 
 enum class ThinkingMode {
     Off,

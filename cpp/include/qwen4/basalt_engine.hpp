@@ -3,6 +3,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -15,11 +16,14 @@
 #include "qwen4/basalt_pack.hpp"
 #include "qwen4/json.hpp"
 #include "qwen4/presets.hpp"
+#include "qwen4/qwen4_protocol.hpp"
 
 namespace qwen4 {
 
 struct GenerationRequest {
     std::string prompt;
+    std::vector<ImageAttachment> images;
+    std::string image_sentinel_prefix;
     int64_t max_new_tokens = 1024;
     double temperature = 0.0;
     double top_p = 1.0;
@@ -55,6 +59,7 @@ struct EngineStats {
     double last_decode_tps = 0.0;
     std::string engine_commit;
     int parallel_slots = 1;
+    bool vision_enabled = false;
 };
 
 class BasaltEngine {
@@ -107,6 +112,10 @@ private:
     bool write_line(std::string_view line);
     void handle_stdout_line(const std::string& line);
     void fail_all_pending(const std::string& reason);
+    bool encode_images_rpc(const std::vector<std::filesystem::path>& img_paths,
+                           const std::vector<std::filesystem::path>& emb_paths,
+                           std::vector<int64_t>& out_token_counts,
+                           std::string* error);
 
     EngineLaunchOptions options_;
     HardwarePreset preset_;
@@ -130,6 +139,11 @@ private:
     bool ready_ = false;
     bool alive_ = false;
     bool supports_text_prompt_ = false;
+    bool pack_has_vision_ = false;
+    bool local_tokenizer_ready_ = false;
+    int32_t vision_start_id_ = -1;
+    int32_t image_pad_id_ = -1;
+    int32_t vision_end_id_ = -1;
     std::string start_error_;
     int64_t max_context_ = 0;
     std::string engine_commit_;
@@ -154,6 +168,14 @@ private:
     uint64_t prompt_rpc_handle_ = 0;
     int64_t prompt_rpc_tokens_ = -1;
     std::string prompt_rpc_error_;
+
+    std::mutex enc_rpc_mu_;
+    std::condition_variable enc_rpc_cv_;
+    bool enc_rpc_waiting_ = false;
+    size_t enc_rpc_expected_ = 0;
+    bool enc_rpc_done_ = false;
+    std::vector<int64_t> enc_rpc_tokens_;
+    std::string enc_rpc_error_;
 
     // Cumulative metrics
     std::atomic<int64_t> total_requests_{0};

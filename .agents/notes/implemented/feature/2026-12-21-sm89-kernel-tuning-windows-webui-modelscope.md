@@ -22,6 +22,7 @@ Status: implemented
    - Add typed `ThinkingMode` (`BASALT_THINKING_MODE=off|auto|on`, default `off`) so Claude Code / Codex / `pi` callers get fast, direct text + tool execution without multi-thousand-token `<think>` loops (`auto` caps unspecified `adaptive` effort to `low`).
    - Add native OpenAI Responses API (`POST /v1/responses`, streaming SSE + non-streaming JSON) alongside Anthropic `POST /v1/messages` in `qwen4_protocol.cpp` and `http_server.cpp`, handling both `function_call` and Codex freeform `custom_tool_call` (`apply_patch`) with zero third-party libraries.
    - Unify Windows, Linux Docker (`Dockerfile`), and Colab L4 (`scripts/colab-l4-service.sh`) onto a single executable (`qwen4-gateway` / `qwen4-gateway.exe`) built with `-DQWEN4_EMBED_ENGINE=ON` (linking `engine/`'s `basalt_runtime` directly and self-reexecing via `--basalt-worker` for crash/VRAM isolation), mechanically verified by `scripts/verify-single-layer.sh` and `.github/workflows/release-windows.yml`.
+   - Implement native zero-dependency C++20 multimodal image recognition across both `POST /v1/messages` (Anthropic `type: "image"` base64 / `data:` URLs in user turns and `tool_result` arrays) and `POST /v1/responses` (OpenAI `type: "input_image"` / `image_url` in user turns and `function_call_output` arrays), driving `basalt --serve --vision` via `ENC` + dynamic vocab `<|vision_start|><|image_pad|>...<|vision_end|>` token splicing + `GENI`/`BGENI` with space-free RAII temp files (rejecting remote HTTP(S) image URLs to avoid SSRF).
 
 ## Alternatives considered
 
@@ -33,5 +34,5 @@ Status: implemented
 ## Consequences
 
 - Colab L4 single-stream lossless round latency drops `-32%` (`31.21 -> 21.34 ms/window`, `119–148.8 tok/s`); 8-way concurrent batching reaches `183.9 tok/s` lossless and `203.4 tok/s` with `BASALT_ROUTE_TOPK=5`.
-- Tagging `v*` triggers `.github/workflows/release-windows.yml` to publish a self-contained Windows `sm_89` zip with `qwen4-gateway.exe`, `basalt.exe`, and verified CUDA 13.0 runtime DLLs.
-- `scripts/colab-l4-service.sh` caches and restores the optimized `/opt/basalt/bin/basalt` binary via Google Drive so VM recoveries skip CUDA compilation.
+- Tagging `v*` triggers `.github/workflows/release-windows.yml` to publish a self-contained Windows `sm_89` zip with single-executable `qwen4-gateway.exe` and verified CUDA 13.0 runtime DLLs.
+- `scripts/colab-l4-service.sh` caches and restores the optimized single-binary `/opt/basalt/bin/qwen4-gateway` via GHCR / Google Drive so VM recoveries skip CUDA compilation.

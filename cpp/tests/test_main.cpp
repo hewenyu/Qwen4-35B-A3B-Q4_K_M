@@ -54,6 +54,27 @@ void write_u64_le(std::vector<uint8_t>& buf, size_t off, uint64_t v) {
     }
 }
 
+std::string gpt2_byte_key(int b) {
+    uint32_t next = 256;
+    uint32_t cp = 0;
+    for (int i = 0; i < 256; ++i) {
+        const bool plain = (i >= 33 && i <= 126) || (i >= 161 && i <= 172) || (i >= 174 && i <= 255);
+        uint32_t cur = plain ? static_cast<uint32_t>(i) : next++;
+        if (i == b) {
+            cp = cur;
+            break;
+        }
+    }
+    std::string out;
+    if (cp <= 0x7F) {
+        out.push_back(static_cast<char>(cp));
+    } else {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+    return out;
+}
+
 void write_synthetic_pack(const std::filesystem::path& path, bool corrupt_sha = false) {
     qwen4::Json meta = qwen4::Json::object();
     meta["name"] = "Qwen4-35B-A3B";
@@ -77,14 +98,24 @@ void write_synthetic_pack(const std::filesystem::path& path, bool corrupt_sha = 
     vocab["</tool_call>"] = 9;
     vocab["END"] = 10;
     vocab["<|im_end|>"] = 11;
+    vocab["<|vision_start|>"] = 12;
+    vocab["<|image_pad|>"] = 13;
+    vocab["<|vision_end|>"] = 14;
+    vocab["<|im_start|>"] = 15;
+    for (int b = 0; b < 256; ++b) {
+        vocab[gpt2_byte_key(b)] = 16 + b;
+    }
     std::string vocab_bytes = vocab.dump();
 
     qwen4::Json types = qwen4::Json::array();
-    for (int i = 0; i <= 11; ++i) {
-        types.push_back((i == 3 || i == 7 || i == 9 || i == 11) ? 3 : 1);
+    for (int i = 0; i < 16 + 256; ++i) {
+        const bool is_ctrl = (i == 3 || i == 7 || i == 9 || (i >= 11 && i <= 15));
+        types.push_back(is_ctrl ? 3 : 1);
     }
     std::string types_bytes = types.dump();
+    std::string merges_bytes;
     std::string dflash_bytes = "DFLASH2_TEST";
+    std::string mmproj_bytes = "MMPROJ_TEST";
 
     struct Sec {
         std::string name;
@@ -93,8 +124,10 @@ void write_synthetic_pack(const std::filesystem::path& path, bool corrupt_sha = 
     std::vector<Sec> secs = {
         {"meta", meta_bytes},
         {"tokenizer/vocab.json", vocab_bytes},
+        {"tokenizer/merges.txt", merges_bytes},
         {"tokenizer/token_type.json", types_bytes},
         {"dflash2/data", dflash_bytes},
+        {"vision/mmproj", mmproj_bytes},
     };
 
     constexpr size_t kHeaderArea = 64 * 1024;
@@ -574,6 +607,88 @@ void test_end_to_end_upstream_anthropic_node() {
           "SSE output_item.done");
     CHECK(r_resp_sse.body.find("event: response.completed") != std::string::npos,
           "SSE response.completed");
+
+    const std::string kTinyPngB64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    auto r_health = http_call(port, "GET", "/health");
+    CHECK(r_health.status == 200 && qwen4::parse_json(r_health.body).at("vision").as_bool(),
+          "/health reports vision == true");
+
+    auto r_vis_anth = http_call(
+        port, "POST", "/v1/messages",
+        std::string(R"({"model":"Qwen4-35B-A3B","max_tokens":64,"messages":[{"role":"user","content":[)") +
+            R"({"type":"image","source":{"type":"base64","media_type":"image/png","data":")" + kTinyPngB64 +
+            R"("}},{"type":"text","text":"Describe this image."}]}]})",
+        "sk-upstream-secret");
+    CHECK(r_vis_anth.status == 200, "Anthropic multimodal image returns 200: " + r_vis_anth.body);
+    auto vaj = qwen4::parse_json(r_vis_anth.body);
+    CHECK(vaj.at("content").size() == 1 && vaj.at("content").as_array()[0].at("text").as_string() == "Hello 世界",
+          "Anthropic multimodal image returns decoded response");
+
+    auto r_vis_tool = http_call(
+        port, "POST", "/v1/messages",
+        std::string(R"({"model":"Qwen4-35B-A3B","max_tokens":64,"messages":[{"role":"user","content":[)") +
+            R"({"type":"image","source":{"type":"base64","media_type":"image/png","data":")" + kTinyPngB64 +
+            R"("}},{"type":"tool_result","tool_use_id":"toolu_1","content":[)" +
+            R"({"type":"text","text":"screenshot"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":")" +
+            kTinyPngB64 + R"("}}]}]}]})",
+        "sk-upstream-secret");
+    CHECK(r_vis_tool.status == 200, "Anthropic multi-image + tool_result returns 200: " + r_vis_tool.body);
+
+    auto r_vis_cnt = http_call(
+        port, "POST", "/v1/messages/count_tokens",
+        std::string(R"({"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":[)") +
+            R"({"type":"image","source":{"type":"base64","media_type":"image/png","data":")" + kTinyPngB64 +
+            R"("}},{"type":"text","text":"hi"}]}]})",
+        "sk-upstream-secret");
+    CHECK(r_vis_cnt.status == 200 && qwen4::parse_json(r_vis_cnt.body).at("input_tokens").as_int() >= 256,
+          "count_tokens accounts for attached image");
+
+    auto r_vis_resp = http_call(
+        port, "POST", "/v1/responses",
+        std::string(R"({"model":"Qwen4-35B-A3B","max_output_tokens":64,"input":[{"role":"user","content":[)") +
+            R"({"type":"input_text","text":"What is in this screenshot?"},)" +
+            R"({"type":"input_image","image_url":"data:image/png;base64,)" + kTinyPngB64 + R"("}]}]})",
+        "sk-upstream-secret");
+    CHECK(r_vis_resp.status == 200, "Responses input_image returns 200: " + r_vis_resp.body);
+    auto vrj = qwen4::parse_json(r_vis_resp.body);
+    CHECK(vrj.at("status").as_string() == "completed" &&
+              vrj.at("output").as_array()[0].at("content").as_array()[0].at("text").as_string() == "Hello 世界",
+          "Responses input_image returns decoded output");
+
+    auto r_vis_codex_tool = http_call(
+        port, "POST", "/v1/responses",
+        std::string(R"({"model":"Qwen4-35B-A3B","max_output_tokens":64,"stream":true,"input":[)") +
+            R"({"role":"user","content":"inspect ui.png"},)" +
+            R"({"type":"function_call","call_id":"call_1","name":"view_image","arguments":"{\"path\":\"ui.png\"}"},)" +
+            R"({"type":"function_call_output","call_id":"call_1","output":[)" +
+            R"({"type":"input_text","text":"image attached"},)" +
+            R"({"type":"input_image","image_url":"data:image/png;base64,)" + kTinyPngB64 + R"("}]}]})",
+        "sk-upstream-secret");
+    CHECK(r_vis_codex_tool.status == 200, "Responses function_call_output image SSE returns 200");
+    CHECK(r_vis_codex_tool.body.find("event: response.completed") != std::string::npos,
+          "Responses vision SSE emits response.completed");
+
+    auto r_vis_anth_sse = http_call(
+        port, "POST", "/v1/messages",
+        std::string(R"({"model":"Qwen4-35B-A3B","max_tokens":64,"stream":true,"messages":[{"role":"user","content":[)") +
+            R"({"type":"image","source":{"type":"base64","media_type":"image/png","data":")" + kTinyPngB64 +
+            R"("}},{"type":"text","text":"Describe"}]}]})",
+        "sk-upstream-secret");
+    CHECK(r_vis_anth_sse.status == 200 && r_vis_anth_sse.body.find("event: message_stop") != std::string::npos,
+          "Anthropic vision SSE streams cleanly");
+
+    auto r_vis_bad_url = http_call(
+        port, "POST", "/v1/responses",
+        R"({"model":"Qwen4-35B-A3B","input":[{"role":"user","content":[{"type":"input_image","image_url":"https://example.com/a.png"}]}]})",
+        "sk-upstream-secret");
+    CHECK(r_vis_bad_url.status == 400, "remote HTTP image URL rejected with 400");
+
+    auto r_vis_bad_b64 = http_call(
+        port, "POST", "/v1/messages",
+        R"({"model":"Qwen4-35B-A3B","max_tokens":16,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"***not-base64***"}}]}]})",
+        "sk-upstream-secret");
+    CHECK(r_vis_bad_b64.status == 400, "malformed base64 image rejected with 400");
 
     srv.stop();
 

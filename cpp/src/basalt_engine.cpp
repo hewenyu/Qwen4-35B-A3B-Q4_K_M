@@ -5,7 +5,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <sstream>
+
+#include "qwen4/sha256.hpp"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -77,6 +81,92 @@ std::vector<std::string> split_ws(std::string_view line) {
     return out;
 }
 
+bool path_safe_for_vision_ipc(const std::filesystem::path& p) {
+    const std::string s = p.string();
+    return !s.empty() && s.find(' ') == std::string::npos && s.find('=') == std::string::npos &&
+           s.find('\t') == std::string::npos && s.find('\n') == std::string::npos;
+}
+
+std::filesystem::path make_safe_vision_temp_dir(const EngineLaunchOptions& opts, std::string* error) {
+    std::vector<std::filesystem::path> bases;
+    std::error_code ec;
+    auto sys_tmp = std::filesystem::temp_directory_path(ec);
+    if (!ec && !sys_tmp.empty()) bases.push_back(sys_tmp);
+    if (!opts.conversation_cache_dir.empty()) bases.emplace_back(opts.conversation_cache_dir);
+    if (!opts.model_path.empty()) {
+        auto parent = std::filesystem::path(opts.model_path).parent_path();
+        if (!parent.empty()) bases.push_back(parent);
+    }
+#ifdef _WIN32
+    bases.emplace_back("C:\\ProgramData\\qwen4_tmp");
+    bases.emplace_back("C:\\qwen4_tmp");
+#else
+    bases.emplace_back("/tmp");
+#endif
+    const std::string leaf = "qwen4_vis_" + random_hex(8);
+    for (const auto& base : bases) {
+        std::filesystem::path candidate = base / leaf;
+        if (!path_safe_for_vision_ipc(candidate)) continue;
+        std::filesystem::create_directories(candidate, ec);
+        if (!ec) return candidate;
+        ec.clear();
+    }
+    if (error) *error = "Unable to create a space-free temporary directory for vision encoding";
+    return {};
+}
+
+bool write_binary_file(const std::filesystem::path& path, const std::vector<uint8_t>& bytes, std::string* error) {
+    std::ofstream fh(path, std::ios::binary | std::ios::trunc);
+    if (!fh.is_open()) {
+        if (error) *error = "Failed to open temp file for writing: " + path.string();
+        return false;
+    }
+    fh.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    if (!fh.good()) {
+        if (error) *error = "Failed writing temp image bytes: " + path.string();
+        return false;
+    }
+    return true;
+}
+
+bool concat_binary_files(const std::vector<std::filesystem::path>& inputs,
+                         const std::filesystem::path& output,
+                         std::string* error) {
+    std::ofstream out(output, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) {
+        if (error) *error = "Failed to open combined embedding file: " + output.string();
+        return false;
+    }
+    char buf[65536];
+    for (const auto& in_path : inputs) {
+        std::ifstream in(in_path, std::ios::binary);
+        if (!in.is_open()) {
+            if (error) *error = "Failed to open image embedding file: " + in_path.string();
+            return false;
+        }
+        while (in.good()) {
+            in.read(buf, sizeof(buf));
+            std::streamsize got = in.gcount();
+            if (got > 0) out.write(buf, got);
+        }
+        if (!out.good()) {
+            if (error) *error = "Failed writing combined embedding file";
+            return false;
+        }
+    }
+    return true;
+}
+
+struct TempDirGuard {
+    std::filesystem::path dir;
+    ~TempDirGuard() {
+        if (!dir.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    }
+};
+
 }  // namespace
 
 BasaltEngine::BasaltEngine(EngineLaunchOptions options, HardwarePreset preset)
@@ -120,6 +210,11 @@ bool BasaltEngine::start(std::string* error) {
         std::lock_guard<std::mutex> lk(state_mu_);
         opts_snap = options_;
         supports_text_prompt_ = false;
+        pack_has_vision_ = false;
+        local_tokenizer_ready_ = false;
+        vision_start_id_ = -1;
+        image_pad_id_ = -1;
+        vision_end_id_ = -1;
         engine_commit_.clear();
         eos_ids_.clear();
         max_context_ = 0;
@@ -128,24 +223,41 @@ bool BasaltEngine::start(std::string* error) {
 
     try {
         PackInspection pack = inspect_basalt_pack(opts_snap.model_path);
-        std::lock_guard<std::mutex> tlk(tok_mu_);
-        std::string derr;
-        if (!decoder_.load_from_pack(pack, &derr)) {
-            if (error) *error = "Failed to load tokenizer from pack: " + derr;
-            return false;
-        }
-        if (pack.sections.contains("tokenizer/vocab.json") &&
-            pack.sections.contains("tokenizer/merges.txt") &&
-            pack.sections.contains("tokenizer/token_type.json")) {
-            std::string vj = read_pack_section(pack, "tokenizer/vocab.json");
-            std::string mj = read_pack_section(pack, "tokenizer/merges.txt");
-            std::string tj = read_pack_section(pack, "tokenizer/token_type.json");
-            std::string terr;
-            local_tokenizer_.set_pretokenize(basalt::program::tokenizer::pretok_qwen35);
-            if (!local_tokenizer_.load(vj, mj, tj, terr)) {
-                std::fprintf(stderr, "[qwen4-gateway] note: local BPE encoder skipped (%s)\n", terr.c_str());
+        bool tok_ok = false;
+        int32_t vis_start = -1;
+        int32_t img_pad = -1;
+        int32_t vis_end = -1;
+        {
+            std::lock_guard<std::mutex> tlk(tok_mu_);
+            std::string derr;
+            if (!decoder_.load_from_pack(pack, &derr)) {
+                if (error) *error = "Failed to load tokenizer from pack: " + derr;
+                return false;
+            }
+            vis_start = decoder_.find_token_id("<|vision_start|>");
+            img_pad = decoder_.find_token_id("<|image_pad|>");
+            vis_end = decoder_.find_token_id("<|vision_end|>");
+            if (pack.sections.contains("tokenizer/vocab.json") &&
+                pack.sections.contains("tokenizer/merges.txt") &&
+                pack.sections.contains("tokenizer/token_type.json")) {
+                std::string vj = read_pack_section(pack, "tokenizer/vocab.json");
+                std::string mj = read_pack_section(pack, "tokenizer/merges.txt");
+                std::string tj = read_pack_section(pack, "tokenizer/token_type.json");
+                std::string terr;
+                local_tokenizer_.set_pretokenize(basalt::program::tokenizer::pretok_qwen35);
+                if (local_tokenizer_.load(vj, mj, tj, terr)) {
+                    tok_ok = true;
+                } else {
+                    std::fprintf(stderr, "[qwen4-gateway] note: local BPE encoder skipped (%s)\n", terr.c_str());
+                }
             }
         }
+        std::lock_guard<std::mutex> lk(state_mu_);
+        pack_has_vision_ = pack.has_vision;
+        local_tokenizer_ready_ = tok_ok;
+        vision_start_id_ = vis_start;
+        image_pad_id_ = img_pad;
+        vision_end_id_ = vis_end;
     } catch (const std::exception& exc) {
         if (error) *error = exc.what();
         return false;
@@ -487,6 +599,14 @@ void BasaltEngine::fail_all_pending(const std::string& reason) {
             prompt_rpc_cv_.notify_all();
         }
     }
+    {
+        std::lock_guard<std::mutex> elk(enc_rpc_mu_);
+        if (enc_rpc_waiting_) {
+            enc_rpc_error_ = reason;
+            enc_rpc_done_ = true;
+            enc_rpc_cv_.notify_all();
+        }
+    }
 }
 
 void BasaltEngine::reader_loop() {
@@ -565,6 +685,36 @@ void BasaltEngine::handle_stdout_line(const std::string& line) {
         }
         ready_ = true;
         ready_cv_.notify_all();
+        return;
+    }
+
+    if (line.rfind("ENC OK ", 0) == 0) {
+        auto parts = split_ws(line);
+        std::lock_guard<std::mutex> lk(enc_rpc_mu_);
+        if (enc_rpc_waiting_ && !enc_rpc_done_) {
+            int64_t n_toks = parts.size() >= 3 ? std::strtoll(parts[2].c_str(), nullptr, 10) : 0;
+            if (n_toks <= 0) {
+                enc_rpc_error_ = "Invalid ENC OK response: " + line;
+                enc_rpc_done_ = true;
+            } else {
+                enc_rpc_tokens_.push_back(n_toks);
+                if (enc_rpc_tokens_.size() >= enc_rpc_expected_) {
+                    enc_rpc_done_ = true;
+                }
+            }
+            if (enc_rpc_done_) enc_rpc_cv_.notify_all();
+        }
+        return;
+    }
+
+    if (line.rfind("ENC ERR", 0) == 0) {
+        std::string msg = line.size() > 8 ? line.substr(8) : line;
+        std::lock_guard<std::mutex> lk(enc_rpc_mu_);
+        if (enc_rpc_waiting_ && !enc_rpc_done_) {
+            enc_rpc_error_ = msg;
+            enc_rpc_done_ = true;
+            enc_rpc_cv_.notify_all();
+        }
         return;
     }
 
@@ -757,6 +907,56 @@ void BasaltEngine::handle_stdout_line(const std::string& line) {
     }
 }
 
+bool BasaltEngine::encode_images_rpc(const std::vector<std::filesystem::path>& img_paths,
+                                     const std::vector<std::filesystem::path>& emb_paths,
+                                     std::vector<int64_t>& out_token_counts,
+                                     std::string* error) {
+    if (img_paths.empty() || img_paths.size() != emb_paths.size()) {
+        if (error) *error = "Invalid image/embedding path list for ENC";
+        return false;
+    }
+
+    std::ostringstream cmd;
+    cmd << "ENC";
+    for (size_t i = 0; i < img_paths.size(); ++i) {
+        cmd << ' ' << img_paths[i].string() << ' ' << emb_paths[i].string();
+    }
+    cmd << '\n';
+    const std::string wire = cmd.str();
+
+    std::unique_lock<std::mutex> elk(enc_rpc_mu_);
+    enc_rpc_cv_.wait(elk, [&] { return !enc_rpc_waiting_; });
+    enc_rpc_waiting_ = true;
+    enc_rpc_expected_ = img_paths.size();
+    enc_rpc_done_ = false;
+    enc_rpc_tokens_.clear();
+    enc_rpc_error_.clear();
+
+    if (!write_line(wire)) {
+        enc_rpc_waiting_ = false;
+        enc_rpc_cv_.notify_one();
+        if (error) *error = "Failed writing ENC command to basalt engine pipe";
+        return false;
+    }
+
+    bool woke = enc_rpc_cv_.wait_for(elk, std::chrono::seconds(180), [&] { return enc_rpc_done_; });
+    std::string err = enc_rpc_error_;
+    out_token_counts = std::move(enc_rpc_tokens_);
+    enc_rpc_waiting_ = false;
+    enc_rpc_cv_.notify_one();
+    elk.unlock();
+
+    if (!woke) {
+        if (error) *error = "Timed out waiting for basalt vision encoder (ENC)";
+        return false;
+    }
+    if (!err.empty() || out_token_counts.size() != img_paths.size()) {
+        if (error) *error = err.empty() ? "Vision encoder returned incomplete token counts" : err;
+        return false;
+    }
+    return true;
+}
+
 GenerationResult BasaltEngine::generate(
     const GenerationRequest& req,
     const std::function<bool(std::string_view)>& on_token_text,
@@ -834,16 +1034,198 @@ GenerationResult BasaltEngine::generate(
     };
 
     bool use_text_ipc = false;
+    bool has_vision_pack = false;
+    bool local_tok_ready = false;
+    int32_t vis_start_id = -1;
+    int32_t img_pad_id = -1;
+    int32_t vis_end_id = -1;
+    int64_t ctx_limit = 0;
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         use_text_ipc = supports_text_prompt_;
+        has_vision_pack = pack_has_vision_;
+        local_tok_ready = local_tokenizer_ready_;
+        vis_start_id = vision_start_id_;
+        img_pad_id = image_pad_id_;
+        vis_end_id = vision_end_id_;
+        ctx_limit = max_context_;
     }
 
+    TempDirGuard vis_tmp_guard;
     std::string wire_cmd;
     std::string wire_payload;
     int64_t local_prompt_tokens = -1;
 
-    if (use_text_ipc) {
+    if (!req.images.empty()) {
+        if (!has_vision_pack || img_pad_id < 0) {
+            release_batch_slot();
+            err_res.error = "Model pack does not support vision (missing vision/mmproj or <|image_pad|> token)";
+            return err_res;
+        }
+        if (!local_tok_ready) {
+            release_batch_slot();
+            err_res.error = "Vision requests require pack tokenizer/merges.txt for local BPE tokenization";
+            return err_res;
+        }
+        if (req.image_sentinel_prefix.empty()) {
+            release_batch_slot();
+            err_res.error = "Vision request is missing image sentinel prefix";
+            return err_res;
+        }
+
+        std::vector<std::string_view> text_chunks;
+        std::vector<size_t> img_order;
+        size_t pos = 0;
+        while (pos <= req.prompt.size()) {
+            size_t hit = req.prompt.find(req.image_sentinel_prefix, pos);
+            if (hit == std::string::npos) {
+                text_chunks.emplace_back(std::string_view(req.prompt).substr(pos));
+                break;
+            }
+            text_chunks.emplace_back(std::string_view(req.prompt).substr(pos, hit - pos));
+            size_t idx_start = hit + req.image_sentinel_prefix.size();
+            size_t idx_end = req.prompt.find('\x1e', idx_start);
+            if (idx_end == std::string::npos) {
+                release_batch_slot();
+                err_res.error = "Malformed image placeholder in rendered prompt";
+                return err_res;
+            }
+            size_t img_idx = std::strtoull(req.prompt.substr(idx_start, idx_end - idx_start).c_str(), nullptr, 10);
+            if (img_idx >= req.images.size()) {
+                release_batch_slot();
+                err_res.error = "Image placeholder index out of range";
+                return err_res;
+            }
+            img_order.push_back(img_idx);
+            pos = idx_end + 1;
+        }
+        if (img_order.empty()) {
+            release_batch_slot();
+            err_res.error = "No image placeholders found for attached images";
+            return err_res;
+        }
+
+        std::string tmp_err;
+        vis_tmp_guard.dir = make_safe_vision_temp_dir(options(), &tmp_err);
+        if (vis_tmp_guard.dir.empty()) {
+            release_batch_slot();
+            err_res.error = tmp_err;
+            return err_res;
+        }
+
+        std::vector<std::filesystem::path> img_paths;
+        std::vector<std::filesystem::path> emb_paths;
+        img_paths.reserve(img_order.size());
+        emb_paths.reserve(img_order.size());
+        for (size_t k = 0; k < img_order.size(); ++k) {
+            auto ip = vis_tmp_guard.dir / ("img_" + std::to_string(k) + ".bin");
+            auto ep = vis_tmp_guard.dir / ("emb_" + std::to_string(k) + ".bin");
+            if (!write_binary_file(ip, req.images[img_order[k]].bytes, &tmp_err)) {
+                release_batch_slot();
+                err_res.error = tmp_err;
+                return err_res;
+            }
+            img_paths.push_back(std::move(ip));
+            emb_paths.push_back(std::move(ep));
+        }
+
+        std::vector<int64_t> img_tok_counts;
+        std::string enc_err;
+        const bool enc_ok = encode_images_rpc(img_paths, emb_paths, img_tok_counts, &enc_err);
+        for (const auto& ip : img_paths) {
+            std::error_code ec;
+            std::filesystem::remove(ip, ec);
+        }
+        if (!enc_ok) {
+            release_batch_slot();
+            err_res.error = "Vision encoding failed: " + enc_err;
+            return err_res;
+        }
+
+        std::filesystem::path combined_emb = emb_paths[0];
+        if (emb_paths.size() > 1) {
+            combined_emb = vis_tmp_guard.dir / "combined.emb";
+            if (!concat_binary_files(emb_paths, combined_emb, &tmp_err)) {
+                release_batch_slot();
+                err_res.error = tmp_err;
+                return err_res;
+            }
+            for (const auto& ep : emb_paths) {
+                std::error_code ec;
+                std::filesystem::remove(ep, ec);
+            }
+        }
+
+        std::vector<int32_t> tids;
+        std::string terr;
+        {
+            std::lock_guard<std::mutex> tlk(tok_mu_);
+            for (size_t c = 0; c < text_chunks.size(); ++c) {
+                if (!text_chunks[c].empty()) {
+                    std::vector<int32_t> part;
+                    if (!local_tokenizer_.encode(text_chunks[c], true, {}, part, terr)) {
+                        release_batch_slot();
+                        err_res.error = "Local BPE tokenization failed: " + terr;
+                        return err_res;
+                    }
+                    tids.insert(tids.end(), part.begin(), part.end());
+                }
+                if (c < img_tok_counts.size()) {
+                    if (vis_start_id >= 0) tids.push_back(vis_start_id);
+                    tids.insert(tids.end(), static_cast<size_t>(img_tok_counts[c]), img_pad_id);
+                    if (vis_end_id >= 0) tids.push_back(vis_end_id);
+                }
+            }
+        }
+        if (tids.empty()) {
+            release_batch_slot();
+            err_res.error = "Multimodal prompt tokenized to zero tokens";
+            return err_res;
+        }
+
+        local_prompt_tokens = static_cast<int64_t>(tids.size());
+        int64_t effective_max_new = req.max_new_tokens;
+        if (ctx_limit > 0) {
+            const int64_t room = ctx_limit - 8 - local_prompt_tokens;
+            if (room < 1) {
+                release_batch_slot();
+                err_res.error = "Prompt (" + std::to_string(local_prompt_tokens) +
+                                " tokens including images) exceeds context (" + std::to_string(ctx_limit) + ")";
+                return err_res;
+            }
+            if (req.clip_max_new) {
+                effective_max_new = std::min<int64_t>(effective_max_new, room);
+            }
+        }
+
+        std::ostringstream hdr;
+        if (use_batch) {
+            hdr << "BGENI " << slot->slot_id << " " << effective_max_new;
+        } else {
+            hdr << "GENI " << effective_max_new;
+        }
+        char num[64];
+        if (req.temperature > 0.0) {
+            std::snprintf(num, sizeof(num), "%.4f", req.temperature);
+            hdr << " temperature=" << num;
+        }
+        if (req.top_p > 0.0 && req.top_p < 1.0) {
+            std::snprintf(num, sizeof(num), "%.4f", req.top_p);
+            hdr << " top_p=" << num;
+        }
+        if (req.top_k > 0) hdr << " top_k=" << req.top_k;
+        if (req.seed.has_value()) hdr << " seed=" << *req.seed;
+        hdr << " " << combined_emb.string() << " ";
+        for (size_t i = 0; i < tids.size(); ++i) {
+            if (i > 0) hdr << ',';
+            hdr << tids[i];
+        }
+        hdr << "\n";
+        wire_cmd = hdr.str();
+        if (on_prompt_counted) {
+            on_prompt_counted(local_prompt_tokens);
+        }
+    } else if (use_text_ipc) {
         std::ostringstream hdr;
         if (use_batch) {
             hdr << "BGENT " << slot->slot_id << " " << req.max_new_tokens;
@@ -1108,6 +1490,7 @@ EngineStats BasaltEngine::stats() const {
     s.last_decode_tps = last_decode_tps_;
     s.engine_commit = engine_commit_;
     s.parallel_slots = options_.parallel_slots;
+    s.vision_enabled = pack_has_vision_ && image_pad_id_ >= 0 && local_tokenizer_ready_;
     return s;
 }
 

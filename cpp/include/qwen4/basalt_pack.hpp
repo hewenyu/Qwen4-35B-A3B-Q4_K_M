@@ -49,6 +49,7 @@ public:
     size_t vocab_size() const { return raw_tokens_.size(); }
     std::string decode_token_bytes(int32_t token_id) const;
     bool is_control_token(int32_t token_id) const;
+    int32_t find_token_id(std::string_view token) const;
 
     // Incremental UTF-8 decoder so split multi-byte characters are held until complete.
     struct StreamDecoder {

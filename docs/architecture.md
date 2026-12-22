@@ -7,7 +7,7 @@
 ```mermaid
 flowchart LR
     Gateway["Upper-Layer Gateway / Client"] -->|"HTTPS CF Tunnel + single x-api-key"| Node["qwen4-gateway serve (C++20, zero deps)"]
-    Node -->|"Pipe IPC (GEN/GENT/BGEN/T/BT/DONE)"| Engine["basalt --serve (CUDA sm_89)"]
+    Node -->|"Pipe IPC (ENC/GEN/GENT/GENI/BGEN/BGENI/T/BT/DONE)"| Engine["qwen4-gateway --basalt-worker --serve --vision (CUDA sm_89)"]
     Engine -->|"VRAM tier"| VRAM["L4 24GB VRAM (10,240 Experts, q4_0/int8 KV, DFlash2)"]
     Engine -->|"Pinned RAM + NVMe"| Storage["Host RAM + /models/.basalt + /data Cache"]
 ```
@@ -20,8 +20,8 @@ flowchart LR
 - `presets.hpp` / `presets.cpp`: `preset_registry()` (see [configuration.md](configuration.md)), cross-platform `nvidia-smi` + RAM hardware probe (`Win32` and Linux), and `basalt --serve` argument builder (selecting `--spec 0` when `parallel > 1`).
 - `model_downloader.hpp` / `model_downloader.cpp`: Resumable HTTPS Range downloader (`WinHTTP` on Windows, system `curl` on POSIX) supporting `DownloadSource` (`modelscope`, `hf-mirror`, `huggingface`, `url`), SSRF host blocking, models-directory path jail, `.basalt` enforcement, and `BASALTMF` v2 verification.
 - `webui.hpp`: Embedded Chinese (`zh-CN`) HTML/JS control panel (`GET /`, `GET /ui`) for `qwen4-gateway ui`, exposing model download progress, service start/stop, throughput metrics, and streaming chat testing.
-- `qwen4_protocol.hpp` / `qwen4_protocol.cpp`: Anthropic Messages (`render_anthropic_to_qwen4`) and OpenAI Responses (`render_responses_to_qwen4`, supporting both `function` and freeform `custom` tools such as Codex `apply_patch`) to Qwen4 `<|im_start|>` template renderers passing through only caller-supplied `tools` (no injected built-in tools), typed `ThinkingMode` (`off|auto|on`), and byte-safe `Qwen4StreamParser` emitting `ThinkingDelta`, `TextDelta`, and typed `ToolCall` events.
-- `basalt_engine.hpp` / `basalt_engine.cpp`: Cross-platform (`CreateProcessA` Win32 pipes and POSIX `pipe`/`fork`/`execvp`) supervisor for `basalt --serve` with embedded native C++ Qwen4 BPE encoder (`bpe.cpp` + `pretok_qwen35.cpp`), supporting solo (`GEN`/`GENT`) and concurrent multi-slot batch (`BGEN`/`BGENT`/`BADM`/`BT`/`BDONE`) generation plus `STOP`/`BSTOP` cancellation.
+- `qwen4_protocol.hpp` / `qwen4_protocol.cpp`: Anthropic Messages (`render_anthropic_to_qwen4`) and OpenAI Responses (`render_responses_to_qwen4`, supporting both `function` and freeform `custom` tools such as Codex `apply_patch`) to Qwen4 `<|im_start|>` renderers with native zero-dependency base64 / `data:` URL multimodal image extraction (`type: "image"` and `type: "input_image"` across user messages and tool results; remote HTTP(S) image URLs rejected to prevent SSRF), typed `ThinkingMode` (`off|auto|on`), and byte-safe `Qwen4StreamParser`.
+- `basalt_engine.hpp` / `basalt_engine.cpp`: Cross-platform (`CreateProcessA` Win32 pipes and POSIX `pipe`/`fork`/`execvp`) supervisor for `--basalt-worker --serve --vision` with embedded native C++ Qwen4 BPE encoder (`bpe.cpp` + `pretok_qwen35.cpp`), supporting text (`GEN`/`GENT`/`BGEN`/`BGENT`) and native GPU vision (`ENC` + `<|vision_start|><|image_pad|>...<|vision_end|>` token splicing + `GENI`/`BGENI`) generation plus `STOP`/`BSTOP` cancellation.
 - `http_server.hpp` / `http_server.cpp`: Cross-platform (`WinSock2` and POSIX) HTTP/1.1 + chunked SSE server exposing public `GET /health` and API-key-authenticated `/v1/*` routes (`POST /v1/messages`, `POST /v1/responses`, `POST /v1/messages/count_tokens`, `GET /v1/models`, `GET /v1/status`). Control routes (`GET /`, `GET /ui`, `/api/ui/*`, `/api/engine/*`, `/api/download/*`) stay disabled (`404`) in `serve` mode; in `ui` mode (or `--enable-webui`), they require the configured API key, reject cross-origin `Origin` headers and non-JSON `POST`s, and never emit wildcard CORS headers.
 
 ## Single-layer zero-Python container layout
