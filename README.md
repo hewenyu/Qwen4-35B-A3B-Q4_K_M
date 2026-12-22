@@ -100,7 +100,7 @@ make verify-image
 make up
 ```
 
-`scripts/verify-single-layer.sh` 机械校验：`RootFS.Layers == 1`、存在 `/opt/basalt/bin/basalt` 与 `/opt/basalt/bin/qwen4-gateway`、且镜像内无任何 Python 运行时。
+`scripts/verify-single-layer.sh` 机械校验：`RootFS.Layers == 1`、`/opt/basalt/bin` 内**有且仅有单一内嵌引擎二进制 `/opt/basalt/bin/qwen4-gateway`**、且镜像内无任何 Python 运行时。
 
 ---
 

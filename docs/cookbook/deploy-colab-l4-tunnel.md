@@ -26,10 +26,9 @@ bash scripts/colab-l4-service.sh up --build-engine
 ```
 
 On startup, the script:
-1. Extracts C++/CUDA `/opt/basalt/bin/basalt` + CUDA 13.5 compat libs from GHCR (or compiles `engine/` with `--build-engine`).
-2. Compiles `qwen4-gateway` directly from `cpp/` + `engine/src/program/tokenizer/` (zero external library dependencies beyond `pthread`).
-3. Restores and verifies `Qwen4-35B-A3B-Q4_K_M.basalt` from Google Drive onto local VM NVMe and prewarms the PLE page cache.
-4. Starts `qwen4-gateway serve` (single API key stored in `data/colab/node_api_key.txt`) + `cloudflared tunnel` and writes the endpoint card to `data/colab/endpoints/qwen4-l4-1.json`.
+1. Extracts the unified single-binary `/opt/basalt/bin/qwen4-gateway` (with embedded `Basalt-Ada` `sm_89` engine) + CUDA 13.5 compat libs from GHCR (or compiles `-DQWEN4_EMBED_ENGINE=ON` from source with `--build-engine`).
+2. Restores and verifies `Qwen4-35B-A3B-Q4_K_M.basalt` from Google Drive (or `BASALT_PACK_URL` when `COLAB_MOUNT_DRIVE=false`) onto local VM NVMe and prewarms the PLE page cache.
+3. Starts `qwen4-gateway serve` (self-spawning its embedded engine via `--basalt-worker`, single API key stored in `data/colab/node_api_key.txt`) + `cloudflared tunnel` and writes the endpoint card to `data/colab/endpoints/qwen4-l4-1.json`.
 
 ## Step 2: Connect your upper-layer gateway or client
 

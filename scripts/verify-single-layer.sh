@@ -32,11 +32,15 @@ if [[ "${REQUIRE_CUDA}" != "NVIDIA_REQUIRE_CUDA=cuda>=13.0" ]]; then
 fi
 echo "[verify] PASS: ${REQUIRE_CUDA}"
 
-echo "[verify] running in-container C++20 zero-Python linkage, FFmpeg, profile, and gateway self-checks..."
+echo "[verify] running in-container single-binary C++20 zero-Python linkage, FFmpeg, profile, and gateway self-checks..."
 docker run --rm --platform linux/amd64 --entrypoint /bin/sh "${IMAGE_TAG}" -euc '
-    test -x /opt/basalt/bin/basalt
-    test -x /opt/basalt/bin/basalt-vision
     test -x /opt/basalt/bin/qwen4-gateway
+    BIN_COUNT="$(find /opt/basalt/bin -maxdepth 1 -type f | wc -l | tr -d " ")"
+    if [ "${BIN_COUNT}" != "1" ]; then
+        echo "FAIL: expected strictly 1 executable in /opt/basalt/bin, got ${BIN_COUNT}:" >&2
+        ls -la /opt/basalt/bin >&2
+        exit 1
+    fi
     test -f /opt/basalt/data/profiles/qwen4exp-40x256.prof
     test -d /usr/local/cuda/compat
 
@@ -46,13 +50,11 @@ docker run --rm --platform linux/amd64 --entrypoint /bin/sh "${IMAGE_TAG}" -euc 
     fi
 
     CHECK_LD="/usr/local/cuda/compat:/usr/local/cuda/lib64:/usr/local/cuda/targets/x86_64-linux/lib:${LD_LIBRARY_PATH:-}"
-    for bin in /opt/basalt/bin/basalt /opt/basalt/bin/qwen4-gateway; do
-        if LD_LIBRARY_PATH="${CHECK_LD}" ldd "${bin}" | grep -q "not found"; then
-            echo "Missing shared libraries for ${bin}:" >&2
-            LD_LIBRARY_PATH="${CHECK_LD}" ldd "${bin}" >&2
-            exit 1
-        fi
-    done
+    if LD_LIBRARY_PATH="${CHECK_LD}" ldd /opt/basalt/bin/qwen4-gateway | grep -q "not found"; then
+        echo "Missing shared libraries for /opt/basalt/bin/qwen4-gateway:" >&2
+        LD_LIBRARY_PATH="${CHECK_LD}" ldd /opt/basalt/bin/qwen4-gateway >&2
+        exit 1
+    fi
 
     for lib in libavformat.so.60 libavcodec.so.60 libavutil.so.58 libswscale.so.7; do
         if ! ldconfig -p | grep -q "${lib}"; then
@@ -63,6 +65,7 @@ docker run --rm --platform linux/amd64 --entrypoint /bin/sh "${IMAGE_TAG}" -euc 
 
     /opt/basalt/bin/qwen4-gateway render-args --preset l4-24g >/tmp/l4.json
     /opt/basalt/bin/qwen4-gateway render-args --preset rtx4090-24g >/tmp/4090.json
+    LD_LIBRARY_PATH="${CHECK_LD}" /opt/basalt/bin/qwen4-gateway --basalt-worker --help >/dev/null
 '
 
 echo "[verify] ALL CHECKS PASSED for zero-Python single-layer image ${IMAGE_TAG}"

@@ -40,27 +40,22 @@ RUN apt-get update \
     && ln -sfn "/usr/local/cuda-${CUDA_DOT_VERSION}" /usr/local/cuda \
     && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /opt/basalt
-COPY engine/ /opt/basalt/
+WORKDIR /src
+COPY CMakeLists.txt /src/CMakeLists.txt
+COPY cpp/ /src/cpp/
+COPY engine/ /src/engine/
 
-RUN cmake -S . -B build -G Ninja \
+RUN cmake -S /src -B /src/build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
+        -DQWEN4_EMBED_ENGINE=ON \
+        -DQWEN4_BUILD_TESTS=OFF \
         -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCH}" \
         -DBASALT_MODELS="${BASALT_MODELS}" \
-        -DBUILD_TESTING=OFF \
-    && cmake --build build -j"$(nproc)" \
-    && (strip --strip-unneeded /opt/basalt/bin/* || true)
-
-COPY CMakeLists.txt /tmp/qwen4-gateway/CMakeLists.txt
-COPY cpp /tmp/qwen4-gateway/cpp
-COPY engine/include /tmp/qwen4-gateway/engine/include
-COPY engine/src/program/tokenizer /tmp/qwen4-gateway/engine/src/program/tokenizer
-
-RUN cmake -S /tmp/qwen4-gateway -B /tmp/qwen4-gateway/build -G Ninja \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DQWEN4_BUILD_TESTS=OFF \
-    && cmake --build /tmp/qwen4-gateway/build -j"$(nproc)" \
-    && cp /tmp/qwen4-gateway/build/qwen4-gateway /opt/basalt/bin/qwen4-gateway \
+    && cmake --build /src/build --target qwen4-gateway -j"$(nproc)" \
+    && mkdir -p /opt/basalt/bin \
+    && cp /src/build/qwen4-gateway /opt/basalt/bin/qwen4-gateway \
+    && cp /src/engine/LICENSE /opt/basalt/LICENSE \
+    && cp /src/engine/THIRD_PARTY_LICENSES /opt/basalt/THIRD_PARTY_LICENSES \
     && strip --strip-unneeded /opt/basalt/bin/qwen4-gateway
 
 # ------------------------------------------------------------------ Stage 2: Zero-Python minimal runtime rootfs

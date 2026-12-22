@@ -175,18 +175,12 @@ deploy_cpp_node() {
 
     require_tool jq
 
-    local gw_tar
-    gw_tar="$(mktemp "${TMPDIR:-/tmp}/qwen4-gw.XXXXXX")"
-    COPYFILE_DISABLE=1 tar -czf "${gw_tar}" -C "${REPO_ROOT}" CMakeLists.txt cpp engine/include engine/src/program/tokenizer
-    colab_cmd upload -s "${session}" "${gw_tar}" /tmp/qwen4-gw.tar.gz
-    rm -f "${gw_tar}"
-
     if [[ "${build_engine}" == "true" ]]; then
-        echo "[colab-cpp] Uploading full vendored C++/CUDA engine/ source to '${session}'..."
+        echo "[colab-cpp] Uploading full source (cpp/ + engine/) for single-binary build on '${session}'..."
         local eng_tar
-        eng_tar="$(mktemp "${TMPDIR:-/tmp}/qwen4-engine.XXXXXX")"
-        COPYFILE_DISABLE=1 tar -czf "${eng_tar}" -C "${REPO_ROOT}" engine
-        colab_cmd upload -s "${session}" "${eng_tar}" /tmp/qwen4-engine.tar.gz
+        eng_tar="$(mktemp "${TMPDIR:-/tmp}/qwen4-full.XXXXXX")"
+        COPYFILE_DISABLE=1 tar -czf "${eng_tar}" -C "${REPO_ROOT}" CMakeLists.txt cpp engine
+        colab_cmd upload -s "${session}" "${eng_tar}" /tmp/qwen4-full.tar.gz
         rm -f "${eng_tar}"
     fi
 
@@ -231,8 +225,8 @@ mkdir -p "\${MODELS_DIR}" "\${DATA_DIR}/profiles" "\${DATA_DIR}/conversations" "
 GPU_INFO="\$(nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader)"
 echo "[vm:\${SESSION_NAME}] GPU detected: \${GPU_INFO}"
 
-# 1. Extract CUDA 13.5 compat libs + prebuilt C++/CUDA bin/basalt from single-layer GHCR image
-if [[ ! -d /usr/local/cuda-13.5 || ! -x /opt/basalt/bin/basalt ]]; then
+# 1. Extract CUDA 13.5 compat libs + single-binary qwen4-gateway (with embedded Basalt-Ada sm_89) from GHCR
+if [[ ! -d /usr/local/cuda-13.5 || ! -x /opt/basalt/bin/qwen4-gateway ]]; then
     echo "[vm:\${SESSION_NAME}] Extracting single-layer runtime from ghcr.io/\${GHCR_REPO}:\${GHCR_TAG}..."
     TOKEN="\$(curl -fsSL "https://ghcr.io/token?scope=repository:\${GHCR_REPO}:pull" | jq -r '.token')"
     MANIFEST="\$(curl -fsSL -H "Authorization: Bearer \${TOKEN}" \
@@ -247,65 +241,42 @@ if [[ ! -d /usr/local/cuda-13.5 || ! -x /opt/basalt/bin/basalt ]]; then
     ldconfig
 fi
 
-DRIVE_BIN="\${DRIVE_ROOT}/bin/basalt"
+DRIVE_BIN="\${DRIVE_ROOT}/bin/qwen4-gateway"
 if [[ "\${USE_DRIVE}" == "true" && -x "\${DRIVE_BIN}" && "\${BUILD_ENGINE}" != "true" ]]; then
     mkdir -p /opt/basalt/bin
-    if [[ ! -x /opt/basalt/bin/basalt ]] || ! cmp -s "\${DRIVE_BIN}" /opt/basalt/bin/basalt; then
-        echo "[vm:\${SESSION_NAME}] Restoring optimized sm_89 basalt binary from Google Drive..."
-        cp -f "\${DRIVE_BIN}" /opt/basalt/bin/basalt.new
-        chmod +x /opt/basalt/bin/basalt.new
-        mv -f /opt/basalt/bin/basalt.new /opt/basalt/bin/basalt
+    if [[ ! -x /opt/basalt/bin/qwen4-gateway ]] || ! cmp -s "\${DRIVE_BIN}" /opt/basalt/bin/qwen4-gateway; then
+        echo "[vm:\${SESSION_NAME}] Restoring single-binary qwen4-gateway from Google Drive..."
+        cp -f "\${DRIVE_BIN}" /opt/basalt/bin/qwen4-gateway.new
+        chmod +x /opt/basalt/bin/qwen4-gateway.new
+        mv -f /opt/basalt/bin/qwen4-gateway.new /opt/basalt/bin/qwen4-gateway
     fi
 fi
 
-# 1b. Optional full from-source CUDA sm_89 compilation of vendored engine/
-if [[ "\${BUILD_ENGINE}" == "true" && -f /tmp/qwen4-engine.tar.gz ]]; then
-    echo "[vm:\${SESSION_NAME}] Compiling vendored C++/CUDA engine/ (sm_89, qwen4exp) from source..."
-    rm -rf /tmp/qwen4-engine-src && mkdir -p /tmp/qwen4-engine-src
-    tar -xzf /tmp/qwen4-engine.tar.gz -C /tmp/qwen4-engine-src 2>/dev/null || true
+# 1b. Optional full from-source single-binary CUDA sm_89 compilation (QWEN4_EMBED_ENGINE=ON)
+if [[ "\${BUILD_ENGINE}" == "true" && -f /tmp/qwen4-full.tar.gz ]]; then
+    echo "[vm:\${SESSION_NAME}] Compiling unified single-binary qwen4-gateway (QWEN4_EMBED_ENGINE=ON, sm_89)..."
+    rm -rf /tmp/qwen4-full-src && mkdir -p /tmp/qwen4-full-src
+    tar -xzf /tmp/qwen4-full.tar.gz -C /tmp/qwen4-full-src 2>/dev/null || true
     if ! command -v ninja >/dev/null 2>&1 || ! command -v cmake >/dev/null 2>&1; then
         DEBIAN_FRONTEND=noninteractive apt-get update -qq
         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends cmake ninja-build >/dev/null
     fi
-    cmake -S /tmp/qwen4-engine-src/engine -B /tmp/qwen4-engine-build -G Ninja \
+    cmake -S /tmp/qwen4-full-src -B /tmp/qwen4-full-build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
+        -DQWEN4_EMBED_ENGINE=ON \
+        -DQWEN4_BUILD_TESTS=OFF \
         -DCMAKE_CUDA_ARCHITECTURES=89 \
-        -DBASALT_MODELS=qwen4exp \
-        -DBUILD_TESTING=OFF
-    cmake --build /tmp/qwen4-engine-build -j"\$(nproc)"
-    cp -f /tmp/qwen4-engine-src/engine/bin/basalt /opt/basalt/bin/basalt
-    strip --strip-unneeded /opt/basalt/bin/basalt || true
-    if [[ "\${USE_DRIVE}" == "true" && -d /content/drive/MyDrive ]]; then
-        mkdir -p "\${DRIVE_ROOT}/bin"
-        cp -f /opt/basalt/bin/basalt "\${DRIVE_BIN}.tmp" && mv -f "\${DRIVE_BIN}.tmp" "\${DRIVE_BIN}"
-    fi
-    rm -rf /tmp/qwen4-engine-src /tmp/qwen4-engine-build /tmp/qwen4-engine.tar.gz
-fi
-
-# 2. Build pure C++20 qwen4-gateway (zero external dependencies beyond pthread)
-if [[ ! -x /opt/basalt/bin/qwen4-gateway || -f /tmp/qwen4-gw.tar.gz ]]; then
-    echo "[vm:\${SESSION_NAME}] Compiling pure C++20 qwen4-gateway..."
-    rm -rf /tmp/qwen4-src && mkdir -p /tmp/qwen4-src
-    tar -xzf /tmp/qwen4-gw.tar.gz -C /tmp/qwen4-src 2>/dev/null || true
-    rm -f /tmp/qwen4-gw.tar.gz
-    g++ -O3 -std=c++20 -pthread -I/tmp/qwen4-src/cpp/include -I/tmp/qwen4-src/engine/include \
-        /tmp/qwen4-src/cpp/src/json.cpp \
-        /tmp/qwen4-src/cpp/src/sha256.cpp \
-        /tmp/qwen4-src/cpp/src/basalt_pack.cpp \
-        /tmp/qwen4-src/cpp/src/presets.cpp \
-        /tmp/qwen4-src/cpp/src/qwen4_protocol.cpp \
-        /tmp/qwen4-src/cpp/src/basalt_engine.cpp \
-        /tmp/qwen4-src/cpp/src/model_downloader.cpp \
-        /tmp/qwen4-src/cpp/src/http_server.cpp \
-        /tmp/qwen4-src/cpp/src/main.cpp \
-        /tmp/qwen4-src/engine/src/program/tokenizer/bpe.cpp \
-        /tmp/qwen4-src/engine/src/program/tokenizer/pretok_qwen35.cpp \
-        /tmp/qwen4-src/engine/src/program/tokenizer/unicode_flags.cpp \
-        -o /opt/basalt/bin/qwen4-gateway.new
+        -DBASALT_MODELS=qwen4exp
+    cmake --build /tmp/qwen4-full-build --target qwen4-gateway -j"\$(nproc)"
+    install -m 0755 /tmp/qwen4-full-build/qwen4-gateway /opt/basalt/bin/qwen4-gateway.new
     strip --strip-unneeded /opt/basalt/bin/qwen4-gateway.new || true
     mv -f /opt/basalt/bin/qwen4-gateway.new /opt/basalt/bin/qwen4-gateway
-    rm -rf /tmp/qwen4-src
-    echo "[vm:\${SESSION_NAME}] Built /opt/basalt/bin/qwen4-gateway cleanly."
+    rm -f /opt/basalt/bin/basalt
+    if [[ "\${USE_DRIVE}" == "true" && -d /content/drive/MyDrive ]]; then
+        mkdir -p "\${DRIVE_ROOT}/bin"
+        cp -f /opt/basalt/bin/qwen4-gateway "\${DRIVE_BIN}.tmp" && mv -f "\${DRIVE_BIN}.tmp" "\${DRIVE_BIN}"
+    fi
+    rm -rf /tmp/qwen4-full-src /tmp/qwen4-full-build /tmp/qwen4-full.tar.gz
 fi
 
 # 3. Install cloudflared binary if absent
@@ -370,8 +341,8 @@ if [[ -f "\${GW_PID_FILE}" ]] && kill -0 "\$(cat "\${GW_PID_FILE}")" 2>/dev/null
 fi
 
 if [[ "\${REUSE_GW}" != "1" ]]; then
-    pkill -f '/opt/basalt/bin/qwen4-gateway serve' || true
-    pkill -f '/opt/basalt/bin/basalt --serve' || true
+    pkill -x qwen4-gateway || true
+    pkill -x basalt || true
     sleep 1
 
     export LD_LIBRARY_PATH="/usr/local/cuda-13.5/compat:/usr/local/cuda-13.5/targets/x86_64-linux/lib:\${LD_LIBRARY_PATH:-}"
@@ -395,7 +366,6 @@ if [[ "\${REUSE_GW}" != "1" ]]; then
         --host 127.0.0.1 \
         --port "\${PORT}" \
         --model "\${MODEL_PACK}" \
-        --basalt-bin /opt/basalt/bin/basalt \
         --preset l4-24g \
         --parallel "\${PARALLEL}" \
         --api-key-file "\${KEY_PATH}" \

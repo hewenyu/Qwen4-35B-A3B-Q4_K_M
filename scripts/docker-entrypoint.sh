@@ -5,7 +5,7 @@ cd /opt/basalt
 
 if [ "$#" -gt 0 ]; then
     case "$1" in
-        qwen4-gateway|basalt|basalt-bench|basalt-probe|basalt-vision|sh|bash)
+        qwen4-gateway|sh|bash)
             exec "$@"
             ;;
     esac

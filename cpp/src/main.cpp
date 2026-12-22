@@ -175,13 +175,14 @@ std::filesystem::path apply_portable_desktop_defaults(qwen4::EngineLaunchOptions
     std::filesystem::path exe_path = current_executable_path(argv0);
     std::filesystem::path exe_dir = exe_path.parent_path();
     if (exe_dir.empty()) exe_dir = std::filesystem::current_path(ec);
-    if (!std::filesystem::is_regular_file(opts.basalt_bin, ec)) {
 #ifdef QWEN4_EMBED_ENGINE
-        if (!exe_path.empty()) {
-            opts.basalt_bin = exe_path.string();
-            opts.worker_prefix_args = {"--basalt-worker"};
-        }
+    const char* explicit_bin_env = std::getenv("BASALT_BIN");
+    if ((!explicit_bin_env || *explicit_bin_env == '\0') && !exe_path.empty()) {
+        opts.basalt_bin = exe_path.string();
+        opts.worker_prefix_args = {"--basalt-worker"};
+    }
 #else
+    if (!std::filesystem::is_regular_file(opts.basalt_bin, ec)) {
 #ifdef _WIN32
         auto local_bin = exe_dir / "basalt.exe";
 #else
@@ -190,8 +191,8 @@ std::filesystem::path apply_portable_desktop_defaults(qwen4::EngineLaunchOptions
         if (std::filesystem::is_regular_file(local_bin, ec)) {
             opts.basalt_bin = local_bin.string();
         }
-#endif
     }
+#endif
 #ifdef _WIN32
     const bool use_portable_paths = true;
 #else
