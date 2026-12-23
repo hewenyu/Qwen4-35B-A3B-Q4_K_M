@@ -1084,6 +1084,7 @@ bool BasaltEngine::encode_video_rpc(const std::filesystem::path& video_path,
                                     const MediaAttachment& spec,
                                     EncodedMediaMeta& out_meta,
                                     std::string* error) {
+    const VideoPolicy vp = options().video_policy;
     std::ostringstream cmd;
     cmd << "ENCV " << video_path.string() << ' ' << emb_path.string();
     if (spec.fps > 0.0) {
@@ -1093,6 +1094,18 @@ bool BasaltEngine::encode_video_rpc(const std::filesystem::path& video_path,
     }
     if (spec.max_frames > 0) cmd << " max_frames=" << spec.max_frames;
     if (spec.max_tokens > 0) cmd << " max_tokens=" << spec.max_tokens;
+    if (vp.max_width > 0) cmd << " max_width=" << vp.max_width;
+    if (vp.max_height > 0) cmd << " max_height=" << vp.max_height;
+    if (vp.max_source_fps > 0.0) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.2f", vp.max_source_fps);
+        cmd << " max_source_fps=" << buf;
+    }
+    if (vp.max_duration_seconds > 0.0) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.2f", vp.max_duration_seconds);
+        cmd << " max_seconds=" << buf;
+    }
     cmd << '\n';
     const std::string wire = cmd.str();
 

@@ -225,6 +225,7 @@ int cmd_serve(int argc, char** argv, bool ui_mode = false) {
         srv_cfg.model_alias = opts.model_alias;
         srv_cfg.api_key = env_or("BASALT_API_KEY", "");
         srv_cfg.enable_webui = ui_mode;
+        srv_cfg.video_policy = opts.video_policy;
 
         std::string api_key_file = env_or("BASALT_API_KEY_FILE", "");
         bool allow_no_model = ui_mode;
@@ -257,6 +258,22 @@ int cmd_serve(int argc, char** argv, bool ui_mode = false) {
                 auto parsed_tm = qwen4::parse_thinking_mode(raw_tm);
                 if (!parsed_tm.has_value()) throw std::invalid_argument("Invalid --thinking-mode: " + raw_tm);
                 srv_cfg.thinking_mode = *parsed_tm;
+            }
+            else if (a == "--video-max-width") {
+                opts.video_policy.max_width = std::stoi(next());
+                srv_cfg.video_policy.max_width = opts.video_policy.max_width;
+            }
+            else if (a == "--video-max-height") {
+                opts.video_policy.max_height = std::stoi(next());
+                srv_cfg.video_policy.max_height = opts.video_policy.max_height;
+            }
+            else if (a == "--video-max-fps") {
+                opts.video_policy.max_source_fps = std::stod(next());
+                srv_cfg.video_policy.max_source_fps = opts.video_policy.max_source_fps;
+            }
+            else if (a == "--video-max-seconds") {
+                opts.video_policy.max_duration_seconds = std::stod(next());
+                srv_cfg.video_policy.max_duration_seconds = opts.video_policy.max_duration_seconds;
             }
             else if (a == "--allow-no-model") allow_no_model = true;
             else if (a == "--enable-webui") srv_cfg.enable_webui = true;

@@ -27,6 +27,7 @@
 #include "qwen4/presets.hpp"
 #include "qwen4/qwen4_protocol.hpp"
 #include "qwen4/sha256.hpp"
+#include "qwen4/video_guard.hpp"
 
 namespace {
 
@@ -234,6 +235,220 @@ HttpResp http_call(int port,
     if (sp1 != std::string::npos) r.status = std::atoi(hdr.c_str() + sp1 + 1);
     r.body = raw.substr(hdr_end + 4);
     return r;
+}
+
+std::vector<uint8_t> make_mp4_box(const char tag[4], const std::vector<uint8_t>& payload) {
+    std::vector<uint8_t> out(8 + payload.size(), 0);
+    const uint32_t sz = static_cast<uint32_t>(out.size());
+    out[0] = static_cast<uint8_t>((sz >> 24) & 0xFF);
+    out[1] = static_cast<uint8_t>((sz >> 16) & 0xFF);
+    out[2] = static_cast<uint8_t>((sz >> 8) & 0xFF);
+    out[3] = static_cast<uint8_t>(sz & 0xFF);
+    std::memcpy(out.data() + 4, tag, 4);
+    if (!payload.empty()) std::memcpy(out.data() + 8, payload.data(), payload.size());
+    return out;
+}
+
+void push_be32(std::vector<uint8_t>& buf, uint32_t v) {
+    buf.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+    buf.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+    buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+    buf.push_back(static_cast<uint8_t>(v & 0xFF));
+}
+
+void push_be16(std::vector<uint8_t>& buf, uint16_t v) {
+    buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+    buf.push_back(static_cast<uint8_t>(v & 0xFF));
+}
+
+std::vector<uint8_t> build_synthetic_mp4(int width, int height, double fps, double duration_s) {
+    std::vector<uint8_t> ftyp_body = {'i', 's', 'o', 'm', 0, 0, 2, 0, 'i', 's', 'o', 'm'};
+    auto ftyp = make_mp4_box("ftyp", ftyp_body);
+
+    const uint32_t timescale = 60000;
+    const uint32_t dur_ticks = static_cast<uint32_t>(duration_s * timescale);
+    const uint32_t sample_delta = static_cast<uint32_t>(timescale / fps);
+    const uint32_t sample_count = std::max<uint32_t>(1, dur_ticks / std::max<uint32_t>(1, sample_delta));
+
+    std::vector<uint8_t> mvhd_body(24, 0);
+    mvhd_body[12] = static_cast<uint8_t>((timescale >> 24) & 0xFF);
+    mvhd_body[13] = static_cast<uint8_t>((timescale >> 16) & 0xFF);
+    mvhd_body[14] = static_cast<uint8_t>((timescale >> 8) & 0xFF);
+    mvhd_body[15] = static_cast<uint8_t>(timescale & 0xFF);
+    mvhd_body[16] = static_cast<uint8_t>((dur_ticks >> 24) & 0xFF);
+    mvhd_body[17] = static_cast<uint8_t>((dur_ticks >> 16) & 0xFF);
+    mvhd_body[18] = static_cast<uint8_t>((dur_ticks >> 8) & 0xFF);
+    mvhd_body[19] = static_cast<uint8_t>(dur_ticks & 0xFF);
+    auto mvhd = make_mp4_box("mvhd", mvhd_body);
+
+    std::vector<uint8_t> tkhd_body(84, 0);
+    const uint32_t w16 = static_cast<uint32_t>(width) << 16;
+    const uint32_t h16 = static_cast<uint32_t>(height) << 16;
+    tkhd_body[76] = static_cast<uint8_t>((w16 >> 24) & 0xFF);
+    tkhd_body[77] = static_cast<uint8_t>((w16 >> 16) & 0xFF);
+    tkhd_body[80] = static_cast<uint8_t>((h16 >> 24) & 0xFF);
+    tkhd_body[81] = static_cast<uint8_t>((h16 >> 16) & 0xFF);
+    auto tkhd = make_mp4_box("tkhd", tkhd_body);
+
+    std::vector<uint8_t> hdlr_body(24, 0);
+    std::memcpy(hdlr_body.data() + 8, "vide", 4);
+    auto hdlr = make_mp4_box("hdlr", hdlr_body);
+
+    auto mdhd = make_mp4_box("mdhd", mvhd_body);
+
+    std::vector<uint8_t> stsd_body;
+    push_be32(stsd_body, 0);
+    push_be32(stsd_body, 1);
+    std::vector<uint8_t> entry(78, 0);
+    const uint32_t entry_sz = static_cast<uint32_t>(entry.size());
+    entry[0] = static_cast<uint8_t>((entry_sz >> 24) & 0xFF);
+    entry[1] = static_cast<uint8_t>((entry_sz >> 16) & 0xFF);
+    entry[2] = static_cast<uint8_t>((entry_sz >> 8) & 0xFF);
+    entry[3] = static_cast<uint8_t>(entry_sz & 0xFF);
+    std::memcpy(entry.data() + 4, "avc1", 4);
+    entry[32] = static_cast<uint8_t>((width >> 8) & 0xFF);
+    entry[33] = static_cast<uint8_t>(width & 0xFF);
+    entry[34] = static_cast<uint8_t>((height >> 8) & 0xFF);
+    entry[35] = static_cast<uint8_t>(height & 0xFF);
+    stsd_body.insert(stsd_body.end(), entry.begin(), entry.end());
+    auto stsd = make_mp4_box("stsd", stsd_body);
+
+    std::vector<uint8_t> stts_body;
+    push_be32(stts_body, 0);
+    push_be32(stts_body, 1);
+    push_be32(stts_body, sample_count);
+    push_be32(stts_body, sample_delta);
+    auto stts = make_mp4_box("stts", stts_body);
+
+    std::vector<uint8_t> stbl_body;
+    stbl_body.insert(stbl_body.end(), stsd.begin(), stsd.end());
+    stbl_body.insert(stbl_body.end(), stts.begin(), stts.end());
+    auto stbl = make_mp4_box("stbl", stbl_body);
+    auto minf = make_mp4_box("minf", stbl);
+
+    std::vector<uint8_t> mdia_body;
+    mdia_body.insert(mdia_body.end(), mdhd.begin(), mdhd.end());
+    mdia_body.insert(mdia_body.end(), hdlr.begin(), hdlr.end());
+    mdia_body.insert(mdia_body.end(), minf.begin(), minf.end());
+    auto mdia = make_mp4_box("mdia", mdia_body);
+
+    std::vector<uint8_t> trak_body;
+    trak_body.insert(trak_body.end(), tkhd.begin(), tkhd.end());
+    trak_body.insert(trak_body.end(), mdia.begin(), mdia.end());
+    auto trak = make_mp4_box("trak", trak_body);
+
+    std::vector<uint8_t> moov_body;
+    moov_body.insert(moov_body.end(), mvhd.begin(), mvhd.end());
+    moov_body.insert(moov_body.end(), trak.begin(), trak.end());
+    auto moov = make_mp4_box("moov", moov_body);
+
+    std::vector<uint8_t> file;
+    file.insert(file.end(), ftyp.begin(), ftyp.end());
+    file.insert(file.end(), moov.begin(), moov.end());
+    return file;
+}
+
+std::vector<uint8_t> make_ebml_elem(std::initializer_list<uint8_t> id, const std::vector<uint8_t>& body) {
+    std::vector<uint8_t> out(id);
+    const size_t n = body.size();
+    if (n < 127) {
+        out.push_back(static_cast<uint8_t>(0x80 | n));
+    } else {
+        out.push_back(static_cast<uint8_t>(0x40 | ((n >> 8) & 0x3F)));
+        out.push_back(static_cast<uint8_t>(n & 0xFF));
+    }
+    out.insert(out.end(), body.begin(), body.end());
+    return out;
+}
+
+std::vector<uint8_t> build_synthetic_webm(int width, int height, double fps) {
+    auto ebml = make_ebml_elem({0x1A, 0x45, 0xDF, 0xA3}, {});
+    std::vector<uint8_t> w_bytes;
+    push_be16(w_bytes, static_cast<uint16_t>(width));
+    std::vector<uint8_t> h_bytes;
+    push_be16(h_bytes, static_cast<uint16_t>(height));
+    auto pw = make_ebml_elem({0xB0}, w_bytes);
+    auto ph = make_ebml_elem({0xBA}, h_bytes);
+    std::vector<uint8_t> vbody;
+    vbody.insert(vbody.end(), pw.begin(), pw.end());
+    vbody.insert(vbody.end(), ph.begin(), ph.end());
+    auto vid = make_ebml_elem({0xE0}, vbody);
+
+    auto ttype = make_ebml_elem({0x83}, {1});
+    const uint32_t ns = static_cast<uint32_t>(1e9 / fps);
+    std::vector<uint8_t> dur_bytes;
+    push_be32(dur_bytes, ns);
+    auto def_dur = make_ebml_elem({0x23, 0xE3, 0x83}, dur_bytes);
+
+    std::vector<uint8_t> tbody;
+    tbody.insert(tbody.end(), ttype.begin(), ttype.end());
+    tbody.insert(tbody.end(), def_dur.begin(), def_dur.end());
+    tbody.insert(tbody.end(), vid.begin(), vid.end());
+    auto tentry = make_ebml_elem({0xAE}, tbody);
+    auto tracks = make_ebml_elem({0x16, 0x54, 0xAE, 0x6B}, tentry);
+    auto seg = make_ebml_elem({0x18, 0x53, 0x80, 0x67}, tracks);
+
+    std::vector<uint8_t> out;
+    out.insert(out.end(), ebml.begin(), ebml.end());
+    out.insert(out.end(), seg.begin(), seg.end());
+    return out;
+}
+
+std::string encode_base64(const std::vector<uint8_t>& bytes) {
+    static constexpr char kTbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((bytes.size() + 2) / 3) * 4);
+    for (size_t i = 0; i < bytes.size(); i += 3) {
+        const uint32_t a = bytes[i];
+        const uint32_t b = (i + 1 < bytes.size()) ? bytes[i + 1] : 0;
+        const uint32_t c = (i + 2 < bytes.size()) ? bytes[i + 2] : 0;
+        const uint32_t t = (a << 16) | (b << 8) | c;
+        out.push_back(kTbl[(t >> 18) & 63]);
+        out.push_back(kTbl[(t >> 12) & 63]);
+        out.push_back(i + 1 < bytes.size() ? kTbl[(t >> 6) & 63] : '=');
+        out.push_back(i + 2 < bytes.size() ? kTbl[t & 63] : '=');
+    }
+    return out;
+}
+
+void test_video_policy_guard() {
+    qwen4::VideoPolicy pol;
+    std::string err;
+    qwen4::VideoProbeResult probe;
+
+    CHECK(qwen4::validate_video_policy(build_synthetic_mp4(1920, 1080, 30.0, 120.0), pol, &probe, &err),
+          "1080p30 landscape must pass: " + err);
+    CHECK(probe.parsed && probe.width == 1920 && probe.height == 1080 && probe.fps > 29.5 && probe.fps < 30.5,
+          "MP4 probe extracted exact 1080p30 metadata");
+
+    CHECK(qwen4::validate_video_policy(build_synthetic_mp4(1080, 1920, 60.0, 300.0), pol, &probe, &err),
+          "1080p60 portrait phone video must pass: " + err);
+
+    CHECK(!qwen4::validate_video_policy(build_synthetic_mp4(3840, 2160, 30.0, 30.0), pol, &probe, &err),
+          "4K 3840x2160 must be rejected");
+    CHECK(err.find("3840x2160") != std::string::npos, "4K rejection mentions resolution");
+
+    CHECK(!qwen4::validate_video_policy(build_synthetic_mp4(2560, 1440, 30.0, 30.0), pol, &probe, &err),
+          "1440p 2560x1440 must be rejected");
+
+    CHECK(!qwen4::validate_video_policy(build_synthetic_mp4(1920, 1080, 120.0, 30.0), pol, &probe, &err),
+          "1080p120 high-FPS must be rejected");
+    CHECK(err.find("120.00 fps") != std::string::npos, "120fps rejection mentions frame rate");
+
+    CHECK(!qwen4::validate_video_policy(build_synthetic_mp4(1280, 720, 240.0, 10.0), pol, &probe, &err),
+          "720p240 high-FPS must be rejected");
+
+    CHECK(!qwen4::validate_video_policy(build_synthetic_mp4(1920, 1080, 30.0, 660.0), pol, &probe, &err),
+          "11-minute (>600s) video must be rejected");
+
+    CHECK(qwen4::validate_video_policy(build_synthetic_webm(1920, 1080, 60.0), pol, &probe, &err),
+          "WebM 1080p60 must pass: " + err);
+    CHECK(!qwen4::validate_video_policy(build_synthetic_webm(3840, 2160, 60.0), pol, &probe, &err),
+          "WebM 4K must be rejected");
+    CHECK(!qwen4::validate_video_policy(build_synthetic_webm(1920, 1080, 120.0), pol, &probe, &err),
+          "WebM 120fps must be rejected");
+
+    std::cout << "[PASS] test_video_policy_guard\n";
 }
 
 void test_json_and_sha256() {
@@ -740,6 +955,43 @@ void test_end_to_end_upstream_anthropic_node() {
         "sk-upstream-secret");
     CHECK(r_vid_bad_fps.status == 400, "out-of-range video fps rejected with 400");
 
+    const std::string mp4_1080p60 = encode_base64(build_synthetic_mp4(1920, 1080, 60.0, 15.0));
+    const std::string mp4_4k30 = encode_base64(build_synthetic_mp4(3840, 2160, 30.0, 15.0));
+    const std::string mp4_1080p120 = encode_base64(build_synthetic_mp4(1920, 1080, 120.0, 15.0));
+
+    auto r_vid_1080p_ok = http_call(
+        port, "POST", "/v1/messages",
+        std::string(R"({"model":"Qwen4-35B-A3B","max_tokens":32,"messages":[{"role":"user","content":[)") +
+            R"({"type":"video","source":{"type":"base64","media_type":"video/mp4","data":")" + mp4_1080p60 +
+            R"("}},{"type":"text","text":"ok"}]}]})",
+        "sk-upstream-secret");
+    CHECK(r_vid_1080p_ok.status == 200, "HTTP /v1/messages accepts 1080p60 MP4: " + r_vid_1080p_ok.body);
+
+    auto r_vid_4k_reject = http_call(
+        port, "POST", "/v1/messages",
+        std::string(R"({"model":"Qwen4-35B-A3B","max_tokens":32,"messages":[{"role":"user","content":[)") +
+            R"({"type":"video","source":{"type":"base64","media_type":"video/mp4","data":")" + mp4_4k30 +
+            R"("}},{"type":"text","text":"4k"}]}]})",
+        "sk-upstream-secret");
+    CHECK(r_vid_4k_reject.status == 400 && r_vid_4k_reject.body.find("3840x2160") != std::string::npos,
+          "HTTP /v1/messages rejects 4K MP4 with 400 before ENCV");
+
+    auto r_vid_120fps_reject = http_call(
+        port, "POST", "/v1/responses",
+        std::string(R"({"model":"Qwen4-35B-A3B","max_output_tokens":32,"input":[{"role":"user","content":[)") +
+            R"({"type":"input_video","video_url":"data:video/mp4;base64,)" + mp4_1080p120 +
+            R"("},{"type":"input_text","text":"120fps"}]}]})",
+        "sk-upstream-secret");
+    CHECK(r_vid_120fps_reject.status == 400 && r_vid_120fps_reject.body.find("120.00 fps") != std::string::npos,
+          "HTTP /v1/responses rejects 120fps MP4 with 400 before ENCV");
+
+    auto r_status = http_call(port, "GET", "/v1/status", "", "sk-upstream-secret");
+    CHECK(r_status.status == 200, "/v1/status 200");
+    auto st_limits = qwen4::parse_json(r_status.body).at("video_limits");
+    CHECK(st_limits.at("max_width").as_int() == 1920 && st_limits.at("max_height").as_int() == 1080 &&
+              st_limits.at("max_fps").as_double() == 60.0,
+          "/v1/status exposes video_limits (1920x1080, 60fps)");
+
     srv.stop();
 
     // UI mode: verify auth enforcement, CSRF/Origin/Content-Type gates, path jail, and SSRF blocks.
@@ -797,6 +1049,7 @@ void test_end_to_end_upstream_anthropic_node() {
 
 int main() {
     test_json_and_sha256();
+    test_video_policy_guard();
     test_basalt_pack_validation_and_decoder();
     test_presets_and_validation();
     test_qwen4_protocol_and_stream_parser();

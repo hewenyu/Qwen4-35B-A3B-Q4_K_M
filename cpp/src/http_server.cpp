@@ -872,6 +872,14 @@ void HttpServer::handle_status(SocketHandle fd, const HttpRequest& req) {
     res["parallel_slots"] = st.parallel_slots;
     res["vision"] = st.vision_enabled;
     res["video"] = st.video_enabled;
+    {
+        Json vl = Json::object();
+        vl["max_width"] = config_.video_policy.max_width;
+        vl["max_height"] = config_.video_policy.max_height;
+        vl["max_fps"] = config_.video_policy.max_source_fps;
+        vl["max_seconds"] = config_.video_policy.max_duration_seconds;
+        res["video_limits"] = std::move(vl);
+    }
     res["inflight_requests"] = st.inflight_requests;
     res["total_requests"] = st.total_requests;
     res["total_prompt_tokens"] = st.total_prompt_tokens;
@@ -953,6 +961,15 @@ void HttpServer::handle_messages(SocketHandle fd, const HttpRequest& req) {
     } catch (const std::exception& exc) {
         send_anthropic_error(fd, 400, "invalid_request_error", exc.what());
         return;
+    }
+    for (const auto& m : rendered.media) {
+        if (m.kind == MediaKind::Video) {
+            std::string verr;
+            if (!validate_video_policy(m.bytes, config_.video_policy, nullptr, &verr)) {
+                send_anthropic_error(fd, 400, "invalid_request_error", verr);
+                return;
+            }
+        }
     }
 
     const std::string msg_id = "msg_" + random_hex(12);
@@ -1202,7 +1219,9 @@ void HttpServer::handle_messages(SocketHandle fd, const HttpRequest& req) {
     parser.finish(all_events);
 
     if (!gres.ok) {
-        send_anthropic_error(fd, 500, "api_error", gres.error);
+        const bool policy_err = gres.error.find("video policy:") != std::string::npos;
+        send_anthropic_error(fd, policy_err ? 400 : 500, policy_err ? "invalid_request_error" : "api_error",
+                             gres.error);
         return;
     }
 
@@ -1307,6 +1326,15 @@ void HttpServer::handle_responses(SocketHandle fd, const HttpRequest& req) {
     } catch (const std::exception& exc) {
         send_openai_error(fd, 400, "invalid_request_error", exc.what());
         return;
+    }
+    for (const auto& m : rendered.media) {
+        if (m.kind == MediaKind::Video) {
+            std::string verr;
+            if (!validate_video_policy(m.bytes, config_.video_policy, nullptr, &verr)) {
+                send_openai_error(fd, 400, "invalid_request_error", verr);
+                return;
+            }
+        }
     }
 
     const std::string resp_id = "resp_" + random_hex(12);
@@ -1660,7 +1688,9 @@ void HttpServer::handle_responses(SocketHandle fd, const HttpRequest& req) {
     parser.finish(all_events);
 
     if (!gres.ok) {
-        send_openai_error(fd, 500, "server_error", gres.error);
+        const bool policy_err = gres.error.find("video policy:") != std::string::npos;
+        send_openai_error(fd, policy_err ? 400 : 500, policy_err ? "invalid_request_error" : "server_error",
+                          gres.error);
         return;
     }
 

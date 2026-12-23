@@ -244,6 +244,10 @@ EngineLaunchOptions launch_options_from_env() {
     }
     opts.default_reasoning_effort = env_str("BASALT_REASONING_EFFORT", "");
     opts.thinking_mode = env_str("BASALT_THINKING_MODE", "off");
+    if (auto vw = env_opt_i64("BASALT_VIDEO_MAX_WIDTH", 64)) opts.video_policy.max_width = static_cast<int>(*vw);
+    if (auto vh = env_opt_i64("BASALT_VIDEO_MAX_HEIGHT", 64)) opts.video_policy.max_height = static_cast<int>(*vh);
+    if (auto vfps = env_opt_double("BASALT_VIDEO_MAX_FPS", 1.0, 240.0)) opts.video_policy.max_source_fps = *vfps;
+    if (auto vsec = env_opt_double("BASALT_VIDEO_MAX_SECONDS", 1.0, 600.0)) opts.video_policy.max_duration_seconds = *vsec;
     return opts;
 }
 

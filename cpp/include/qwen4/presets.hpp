@@ -6,6 +6,8 @@
 #include <string_view>
 #include <vector>
 
+#include "qwen4/video_guard.hpp"
+
 namespace qwen4 {
 
 struct HardwareInfo {
@@ -51,6 +53,7 @@ struct EngineLaunchOptions {
     int parallel_slots = 1;
     std::string default_reasoning_effort;
     std::string thinking_mode = "off";
+    VideoPolicy video_policy;
 };
 
 const std::vector<HardwarePreset>& preset_registry();

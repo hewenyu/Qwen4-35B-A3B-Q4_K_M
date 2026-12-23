@@ -23,6 +23,7 @@ set(QWEN4_CORE_SOURCES
     cpp/src/basalt_pack.cpp
     cpp/src/presets.cpp
     cpp/src/qwen4_protocol.cpp
+    cpp/src/video_guard.cpp
     cpp/src/basalt_engine.cpp
     cpp/src/model_downloader.cpp
     cpp/src/http_server.cpp

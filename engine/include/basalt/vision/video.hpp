@@ -23,6 +23,8 @@ struct VideoOptions {
     int min_volume = 4096;             ///< the smallest frames x height x width volume
     int group_tokens = 4096;           ///< the most merged tokens one group may have (the encoder's sized picture)
     double max_seconds = 600;          ///< decode guards: the source's length and frames, one decoded frame's
+    int max_width = 0, max_height = 0; ///< optional resolution cap (orientation-agnostic long/short side, 0 = off)
+    double max_source_fps = 0.0;       ///< optional source frame rate cap (0 = off)
     int64_t max_source_frames = 100000;   ///< pixels, and the pixels of the sampled frames held at their canvas
     int64_t max_frame_pixels = 64ll << 20;
     int64_t max_held_pixels = 256ll << 20;
@@ -66,6 +68,9 @@ bool read_video(const std::string& path, const VideoOptions& o, Video& out, std:
 /// The sampled frames resized to `canvas` from decoded frames: the step `read_video` takes per frame, for callers that
 /// decoded elsewhere.
 Image video_frame_to_canvas(const Image& frame, Size canvas);
+
+/// Checks stream resolution, source FPS and duration against `o` without opening the decoder.
+bool check_video_policy(const std::string& path, const VideoOptions& o, std::string& err);
 
 /// The device bytes NVDEC is expected to take for the video file at `path` (from its frame size; see read_video), or
 /// -1 when this process has no FFmpeg or the file has no video stream it can read. For a caller that makes room first.

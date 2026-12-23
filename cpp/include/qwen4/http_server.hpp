@@ -13,6 +13,7 @@
 #include "qwen4/basalt_engine.hpp"
 #include "qwen4/model_downloader.hpp"
 #include "qwen4/qwen4_protocol.hpp"
+#include "qwen4/video_guard.hpp"
 
 namespace qwen4 {
 
@@ -35,6 +36,7 @@ struct GatewayServerConfig {
     std::string model_alias = "Qwen4-35B-A3B";
     bool enable_webui = false;
     std::string models_dir;
+    VideoPolicy video_policy;
 };
 
 class HttpServer {

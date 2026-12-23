@@ -44,3 +44,7 @@
 | `BASALT_ROUTE_MIN_W` | `0.0` | Optional normalized router tail weight floor (`(0.0, 0.5)`, all-resident `ar_on()` VRAM path only; `0.0` = disabled) |
 | `BASALT_DFLASH2_BASE_VOCAB` | `40960` | Base BPE rows scored by `Dflash2Head::Listed` (`4096..n_vocab-2048`; `246272` max for Qwen4's `248,320` vocab) |
 | `BASALT_GDN_PAIR` | auto (`sms>=58`) | Force `dense_tc_pair` (`1`) or side-stream `z_fork` (`0`) in GDN layers |
+| `BASALT_VIDEO_MAX_WIDTH` | `1920` | Orientation-agnostic video long-side resolution cap (rejects >1080p uploads with HTTP `400`) |
+| `BASALT_VIDEO_MAX_HEIGHT` | `1080` | Orientation-agnostic video short-side resolution cap (`1920x1080` landscape & `1080x1920` portrait accepted) |
+| `BASALT_VIDEO_MAX_FPS` | `60` | Max source frame rate of uploaded videos (`<= 60.5` fps VFR tolerance; rejects `90`/`120`/`240` fps with HTTP `400`) |
+| `BASALT_VIDEO_MAX_SECONDS` | `600` | Max uploaded video duration in seconds (default 10 minutes) |

@@ -114,6 +114,58 @@ void patchify_video(const std::vector<uint8_t>& frames, int n, Size canvas, cons
 
 Image video_frame_to_canvas(const Image& frame, Size canvas) { return resize_bicubic_to(frame, canvas.w, canvas.h); }
 
+bool check_video_policy(const std::string& path, const VideoOptions& o, std::string& err) {
+    if (o.max_width <= 0 && o.max_height <= 0 && !(o.max_source_fps > 0.0) && !(o.max_seconds > 0.0)) return true;
+    std::string why;
+    const Ffmpeg* F = ffmpeg(why);
+    if (F == nullptr) return true;
+    ff::AVFormatContext* fmt = nullptr;
+    if (F->avformat_open_input(&fmt, path.c_str(), nullptr, nullptr) < 0) return true;
+    bool ok = true;
+    const ff::AVCodec* dec = nullptr;
+    if (F->avformat_find_stream_info(fmt, nullptr) >= 0) {
+        const int index = F->av_find_best_stream(fmt, ff::kMediaTypeVideo, -1, -1, &dec, 0);
+        ff::AVStream* const* streams = ff::field<ff::AVStream**>(fmt, ff::kFmtStreams);
+        if (index >= 0 && (unsigned) index < ff::field<unsigned>(fmt, ff::kFmtNbStreams) && streams != nullptr) {
+            ff::AVStream* st = streams[index];
+            const ff::AbiRow& a = F->abi;
+            const ff::AVCodecParameters* par = ff::field<ff::AVCodecParameters*>(st, a.st_codecpar);
+            const int pw = ff::field<int>(par, a.par_width), ph = ff::field<int>(par, a.par_height);
+            if (o.max_width > 0 && o.max_height > 0 && pw > 0 && ph > 0) {
+                const int max_l = std::max(o.max_width, o.max_height);
+                const int max_s = std::min(o.max_width, o.max_height);
+                if (std::max(pw, ph) > max_l || std::min(pw, ph) > max_s) {
+                    err = "video policy: resolution " + std::to_string(pw) + "x" + std::to_string(ph) +
+                          " exceeds maximum supported " + std::to_string(max_l) + "x" + std::to_string(max_s);
+                    ok = false;
+                }
+            }
+            const double avg = ff::q2d(ff::field<ff::AVRational>(st, a.st_avg_frame_rate));
+            const double rfr = ff::q2d(ff::field<ff::AVRational>(st, a.st_r_frame_rate));
+            const double src_fps = avg > 0 ? avg : rfr > 0 ? rfr : 0.0;
+            if (ok && o.max_source_fps > 0.0 && src_fps > o.max_source_fps + 0.5) {
+                char buf[160];
+                std::snprintf(buf, sizeof buf,
+                              "video policy: frame rate %.2f fps exceeds maximum supported %.0f fps",
+                              src_fps, o.max_source_fps);
+                err = buf;
+                ok = false;
+            }
+            const ff::AVRational tb = ff::field<ff::AVRational>(st, a.st_time_base);
+            const int64_t sdur = ff::field<int64_t>(st, a.st_duration), fdur = ff::field<int64_t>(fmt, a.fmt_duration);
+            const double seconds = sdur > 0 && sdur != ff::kNoPts ? (double) sdur * ff::q2d(tb)
+                                 : fdur > 0 && fdur != ff::kNoPts ? (double) fdur / ff::kTimeBase : 0.0;
+            if (ok && o.max_seconds > 0.0 && seconds > o.max_seconds + 0.5) {
+                err = "video policy: duration " + std::to_string((int64_t) std::ceil(seconds)) +
+                      "s exceeds maximum supported " + std::to_string((int64_t) o.max_seconds) + "s";
+                ok = false;
+            }
+        }
+    }
+    F->avformat_close_input(&fmt);
+    return ok;
+}
+
 int64_t video_nvdec_bytes(const std::string& path) {
     std::string why;
     const Ffmpeg* F = ffmpeg(why);
@@ -155,6 +207,10 @@ bool parse_encv(const std::string& line, std::string& video, std::string& output
         if (k == "fps" && x <= 60) o.fps = x;
         else if (k == "max_frames" && x == std::floor(x) && x >= o.min_frames && x <= 768) o.max_frames = (int) x;
         else if (k == "max_tokens" && x == std::floor(x) && x >= 16 && x <= 1 << 20) o.max_tokens = (int) x;
+        else if (k == "max_width" && x == std::floor(x) && x >= 64 && x <= 16384) o.max_width = (int) x;
+        else if (k == "max_height" && x == std::floor(x) && x >= 64 && x <= 16384) o.max_height = (int) x;
+        else if (k == "max_source_fps" && x <= 240) o.max_source_fps = x;
+        else if (k == "max_seconds" && x <= 600) o.max_seconds = x;
         else { err = "ENCV: " + words[i] + " is not a known option in range"; return false; }
     }
     return true;

@@ -57,6 +57,7 @@ void QfnRuntime::enc_command(const std::string& cmd) {
         vo.cuda_context = basalt::vision::current_context();
         basalt::vision::Video v;
         if (!basalt::vision::parse_encv(cmd, vpath, opath, vo, verr)) { reply_err(verr); return; }
+        if (!basalt::vision::check_video_policy(vpath, vo, verr)) { reply_err(verr); return; }
         // NVDEC takes no more than the card has free above the floor of what the engine allocates after loading
         // (for the seconds of a decode it may use the reserve kept for other programs). When the stream needs more,
         // the expert cache lends it the memory, as SLEEP takes it: the tail segments' experts go to RAM homes, the
