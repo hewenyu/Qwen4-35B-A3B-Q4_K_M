@@ -59,8 +59,10 @@ colab_run_bash() {
     local timeout_s="${3:-1800}"
     local b64
     b64="$(base64 < "${bash_script_path}" | tr -d '\r\n')"
-    printf 'import base64,subprocess,sys\nopen("/tmp/qwen4_vm.sh","wb").write(base64.b64decode("%s"))\np=subprocess.Popen(["bash","/tmp/qwen4_vm.sh"],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)\nfor line in p.stdout:\n  print(line,end="",flush=True)\nrc=p.wait()\nif rc!=0: sys.exit(rc)\n' "${b64}" \
-        | colab_cmd exec -s "${session}" --timeout "${timeout_s}"
+    perl -e 'alarm shift; exec @ARGV' "$((timeout_s + 30))" \
+        bash -c 'printf "%s" "$1" | "${@:2}"' _ \
+        "$(printf 'import base64,subprocess,sys\nopen("/tmp/qwen4_vm.sh","wb").write(base64.b64decode("%s"))\np=subprocess.Popen(["bash","/tmp/qwen4_vm.sh"],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)\nfor line in p.stdout:\n  print(line,end="",flush=True)\nrc=p.wait()\nif rc!=0: sys.exit(rc)\n' "${b64}")" \
+        "${COLAB_BIN}" ${COLAB_AUTH:+--auth "${COLAB_AUTH}"} --config "${COLAB_STATE_FILE}" exec -s "${session}" --timeout "${timeout_s}"
 }
 
 resolve_node_api_key() {
@@ -318,8 +320,63 @@ if [[ ! -f "\${MODEL_PACK}" ]]; then
         mv -f "\${MODEL_PACK}.partial" "\${MODEL_PACK}"
         DRIVE_STATUS="downloaded_from_url"
     else
-        echo "[vm:\${SESSION_NAME}] ERROR: No .basalt pack found at \${MODEL_PACK} or \${DRIVE_PACK}." >&2
-        exit 1
+        echo "[vm:\${SESSION_NAME}] Downloading official weights from Hugging Face and packing BASALTMF v2..."
+        HF_WORK="/content/hf_build"
+        mkdir -p "\${HF_WORK}/raw"
+        python3 - "\${HF_WORK}" "\${MODEL_PACK}" <<'HFPY'
+import os, subprocess, sys
+work, out_pack = sys.argv[1], sys.argv[2]
+raw_dir = os.path.join(work, "raw")
+dflash_dir = os.path.join(work, "dflash2")
+os.makedirs(raw_dir, exist_ok=True)
+os.makedirs(dflash_dir, exist_ok=True)
+from huggingface_hub import hf_hub_download, snapshot_download
+print("[hf] Downloading Qwen4-35B-A3B Q4_K_M GGUF + BF16 mmproj...", flush=True)
+gguf = hf_hub_download(
+    repo_id="dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF",
+    filename="Qwen4-35B-A3B-Q4_K_M.gguf",
+    local_dir=raw_dir,
+)
+mmproj = hf_hub_download(
+    repo_id="dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF",
+    filename="mmproj-Qwen4-35B-A3B-BF16.gguf",
+    local_dir=raw_dir,
+)
+print("[hf] Downloading DFlash2 drafter weights...", flush=True)
+snapshot_download(
+    repo_id="RadixArk/Qwen4-35B-A3B-Dflash2",
+    local_dir=dflash_dir,
+    allow_patterns=["*.json", "*.safetensors"],
+)
+tools_dir = os.path.join(work, "basalt_tools")
+if not os.path.isdir(tools_dir):
+    subprocess.run(["git", "clone", "--filter=blob:none", "https://github.com/KurrynDev13/Basalt-Ada.git", tools_dir], check=True)
+    subprocess.run(["git", "-C", tools_dir, "checkout", "45fdef3656ee1d90ce37b7328897f4b2dfbc6b13"], check=True)
+part_pack = out_pack + ".partial"
+undo_dir = os.path.join(work, "undo")
+if os.path.exists(part_pack):
+    os.remove(part_pack)
+print("[hf] Step 1/2: Packing Q4_K_M GGUF + BF16 vision/mmproj into BASALTMF v2...", flush=True)
+subprocess.run([
+    sys.executable, os.path.join(tools_dir, "tools", "convert", "convert.py"),
+    "--gguf", gguf,
+    "--mmproj", mmproj,
+    "--compat-bf16",
+    "--out", part_pack,
+    "--name", "Qwen4-35B-A3B-Q4_K_M",
+], check=True)
+print("[hf] Step 2/2: Attaching DFlash2 drafter (dflash2/data)...", flush=True)
+subprocess.run([
+    sys.executable, os.path.join(tools_dir, "tools", "convert", "convert.py"),
+    "--into", part_pack,
+    "--dflash2", dflash_dir,
+    "--undo-dir", undo_dir,
+], check=True)
+os.replace(part_pack, out_pack)
+print("[hf] Packed:", out_pack, os.path.getsize(out_pack), flush=True)
+HFPY
+        rm -rf "\${HF_WORK}"
+        DRIVE_STATUS="downloaded_from_huggingface"
     fi
 fi
 
