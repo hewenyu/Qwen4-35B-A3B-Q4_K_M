@@ -77,6 +77,7 @@ using av_read_frame_fn = int (*)(AVFormatContext* s, AVPacket* pkt);
 using avformat_close_input_fn = void (*)(AVFormatContext** s);
 
 using avcodec_version_fn = unsigned (*)();
+using avcodec_find_decoder_by_name_fn = const AVCodec* (*)(const char* name);
 using avcodec_alloc_context3_fn = AVCodecContext* (*)(const AVCodec* codec);
 using avcodec_parameters_to_context_fn = int (*)(AVCodecContext* codec, const AVCodecParameters* par);
 using avcodec_open2_fn = int (*)(AVCodecContext* avctx, const AVCodec* codec, AVDictionary** options);
@@ -131,6 +132,7 @@ constexpr size_t kFrameHeight = 108;         // AVFrame.height
 constexpr size_t kFrameFormat = 116;         // AVFrame.format
 constexpr size_t kPacketStreamIndex = 36;    // AVPacket.stream_index
 constexpr size_t kBufferData = 8;            // AVBufferRef.data
+constexpr size_t kCodecName = 0;             // AVCodec.name (const char*)
 
 /// A field of type T at byte `off` of the structure at `p`.
 template <class T>

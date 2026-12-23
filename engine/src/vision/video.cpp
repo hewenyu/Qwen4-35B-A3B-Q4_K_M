@@ -246,20 +246,29 @@ struct Reader {
             err = F.version + ": layout check failed";
             return false;
         }
+        const ff::AVCodecParameters* par = ff::field<ff::AVCodecParameters*>(st, F.abi.st_codecpar);
+        const int64_t need = nvdec_need((int64_t) ff::field<int>(par, F.abi.par_width) * ff::field<int>(par, F.abi.par_height));
+        const bool can_use_nvdec = gpu >= 0 && (spare < 0 || need <= spare);
+        if (can_use_nvdec && F.avcodec_find_decoder_by_name != nullptr) {
+            const char* cname = ff::field<const char*>(dec, ff::kCodecName);
+            const char* hw_native = nullptr;
+            if (cname != nullptr) {
+                if (std::strcmp(cname, "libdav1d") == 0 || std::strcmp(cname, "libaom-av1") == 0) hw_native = "av1";
+                else if (std::strcmp(cname, "libvpx-vp9") == 0) hw_native = "vp9";
+                else if (std::strcmp(cname, "libvpx") == 0) hw_native = "vp8";
+            }
+            if (hw_native != nullptr) {
+                if (const ff::AVCodec* native = F.avcodec_find_decoder_by_name(hw_native)) dec = native;
+            }
+        }
         ctx = F.avcodec_alloc_context3(dec);
         pkt = F.av_packet_alloc();
         frm = F.av_frame_alloc();
         if (ctx == nullptr || pkt == nullptr || frm == nullptr) { err = "FFmpeg is out of memory"; return false; }
-        if ((r = F.avcodec_parameters_to_context(ctx, ff::field<ff::AVCodecParameters*>(st, F.abi.st_codecpar))) < 0) {
+        if ((r = F.avcodec_parameters_to_context(ctx, par)) < 0) {
             err = "FFmpeg cannot set up the decoder: " + F.error_text(r);
             return false;
         }
-        // NVDEC where the GPU and FFmpeg's build allow: FFmpeg's default format choice takes the device's frames
-        // when a device is set, and decodes in software itself when NVDEC refuses the stream
-        // a stream whose NVDEC surfaces do not fit in what the card can spare is decoded on the CPU rather than take
-        // memory the model needs
-        const ff::AVCodecParameters* par = ff::field<ff::AVCodecParameters*>(st, F.abi.st_codecpar);
-        const int64_t need = nvdec_need((int64_t) ff::field<int>(par, F.abi.par_width) * ff::field<int>(par, F.abi.par_height));
         if (gpu >= 0 && spare >= 0 && need > spare) {
             nvdec_why = "NVDEC needs about " + std::to_string((long long) (need >> 20)) + " MiB, GPU " + std::to_string(gpu) +
                         " can spare " + std::to_string((long long) (spare >> 20));
@@ -484,7 +493,9 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
 bool read_video(const std::string& path, const VideoOptions& o, Video& out, std::string& err) {
     if (read_video_once(path, o, out, err)) return true;
     // only a failure of the decode itself is tried again: a guard or an unreadable file fails the same way twice
-    const bool decoding = err.rfind("FFmpeg cannot decode", 0) == 0 || err.rfind("copying a decoded frame", 0) == 0;
+    const bool decoding = err.rfind("FFmpeg cannot decode", 0) == 0 ||
+                          err.rfind("FFmpeg cannot open the decoder", 0) == 0 ||
+                          err.rfind("copying a decoded frame", 0) == 0;
     if (o.gpu < 0 || !decoding) return false;
     // NVDEC can run out of device memory after it started (the card's memory is the model's): the file is decoded
     // again on the CPU, and the decoder note says why

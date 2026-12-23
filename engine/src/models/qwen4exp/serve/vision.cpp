@@ -73,7 +73,7 @@ void QfnRuntime::enc_command(const std::string& cmd) {
             pf_parts[0].lent.empty()) {
             const auto tb = Clock::now();
             std::string be, quiet;
-            borrowed = vram_command("VRAM " + std::to_string((long long) ((need + floor_b) >> 20) + 1), be, true, &quiet);
+            borrowed = vram_command("VRAM " + std::to_string((long long) ((need + floor_b) >> 20) + 64), be, true, &quiet);
             borrow_ms = std::chrono::duration<double, std::milli>(Clock::now() - tb).count();
             if (!borrowed) borrow_note = ", no NVDEC room: " + be;
             basalt::core::gpu_mem_info(&free_b, &total_b);

@@ -44,6 +44,7 @@ struct Ffmpeg {
     ff::avformat_close_input_fn avformat_close_input = nullptr;
 
     ff::avcodec_version_fn avcodec_version = nullptr;
+    ff::avcodec_find_decoder_by_name_fn avcodec_find_decoder_by_name = nullptr;
     ff::avcodec_alloc_context3_fn avcodec_alloc_context3 = nullptr;
     ff::avcodec_parameters_to_context_fn avcodec_parameters_to_context = nullptr;
     ff::avcodec_open2_fn avcodec_open2 = nullptr;
