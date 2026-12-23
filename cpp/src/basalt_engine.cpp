@@ -1001,8 +1001,8 @@ bool BasaltEngine::lookup_media_cache(const std::string& key,
 void BasaltEngine::store_media_cache(const std::string& key,
                                      const std::filesystem::path& emb_path,
                                      const EncodedMediaMeta& meta) {
-    constexpr size_t kMaxSingleCacheBytes = 32 * 1024 * 1024;
-    constexpr size_t kMaxTotalCacheBytes = 64 * 1024 * 1024;
+    constexpr size_t kMaxSingleCacheBytes = 160 * 1024 * 1024;
+    constexpr size_t kMaxTotalCacheBytes = 256 * 1024 * 1024;
     std::vector<uint8_t> bytes;
     if (!read_binary_file(emb_path, bytes, kMaxSingleCacheBytes)) return;
     std::lock_guard<std::mutex> lk(media_cache_mu_);
